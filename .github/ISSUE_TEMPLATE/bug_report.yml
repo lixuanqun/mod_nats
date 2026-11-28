@@ -1,0 +1,53 @@
+name: Bug 报告
+description: mod_nats 运行中出现异常行为
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 现象
+      description: 发生了什么，期望的行为是什么。
+    validations:
+      required: true
+  - type: input
+    id: module-version
+    attributes:
+      label: mod_nats 版本
+      description: git tag 或 deb 包版本，如 v0.5.1
+      placeholder: v0.5.1
+    validations:
+      required: true
+  - type: input
+    id: fs-version
+    attributes:
+      label: FreeSWITCH 版本
+      placeholder: "1.10.12"
+    validations:
+      required: true
+  - type: input
+    id: nats-version
+    attributes:
+      label: NATS server 版本
+      placeholder: "2.10"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 最小复现路径；能附 nats CLI 发的报文（JSON-RPC 请求与回复）更好。
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: 配置片段
+      description: nats.conf.xml 中与问题相关的参数（脱敏后粘贴）。
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 报文
+      description: fs_cli 日志、控制器收到的 Event/CDR 样本（脱敏后粘贴）。

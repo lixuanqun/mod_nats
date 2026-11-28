@@ -377,3 +377,13 @@ nats stream add FS_METRICS --subjects 'nats.fs.metrics' --storage file --default
 呼叫控制面的思路来自 XSwitch 的开源控制器 [XCtrl](https://github.com/xswitch-cn/xctrl)，以及它使用的 [XCC 协议](https://docs.xswitch.cn/xcc-api/design/)（消息结构见 [xswitch-cn/proto](https://github.com/xswitch-cn/proto) 的 `xctrl.proto`）。Accept 接管、控制器信箱、通道状态事件，还有 `XNode.*` 这组 JSON-RPC 方法，都是顺着这套设计来的。感谢 XSwitch 团队把协议和 SDK 公开出来。
 
 本仓库是独立编写的通用 FreeSWITCH 模块，默认主题前缀是 `nats.fs.`。任何能收发 NATS 消息的程序都可以做控制器。官方 XCtrl SDK 按 [第 2 节](#2-subject-布局) 的方式接入。
+
+## 12. 使用方与反馈（Adopters）
+
+目前仓库没有登记在册的外部使用方，也没有收到过外部 issue。如果你的项目在测试或生产环境里跑 mod_nats，欢迎提 PR 在下表加一行，让后来者知道它在真实 workload 下的表现：
+
+| 使用方 | 场景 | 备注 |
+| --- | --- | --- |
+| （暂无登记） | | |
+
+遇到问题或想提需求，走 [GitHub Issues](https://github.com/lixuanqun/mod_nats/issues)。仓库带 bug 与 feature 两个模板（`.github/ISSUE_TEMPLATE/`），报 bug 请附：模块版本（git tag，如 `v0.5.1`）、FreeSWITCH 版本、NATS server 版本、`nats.conf.xml` 相关片段与复现步骤。已知限制先对照[第 10 节](#10-已知限制)，避免把设计取舍报成 bug。
