@@ -190,7 +190,12 @@ nats sub 'nats.fs.ctrl.>'       # 信箱：通道事件与 Event.Result
 | `fs.channel.data` | `XNode.GetChannelData` | 是 |
 | `fs.native.app` | `XNode.NativeApp` | 是 |
 | `fs.native.api` | `XNode.NativeAPI` | 否，且默认关闭 |
+| `fs.native.bgapi` | `XNode.BgAPI` | 否，且默认关闭。异步 `fs.native.api`（bgapi 语义）：立即 202 + `job_uuid`，命令输出经 `Event.Result` 送达 ctrl 信箱 |
 | `fs.native.jsapi` | `XNode.NativeJSAPI` | 否，且默认关闭 |
+| `fs.channel.senddtmf` | `XNode.SendDTMF` | 是。`dtmf` 为 DTMF 符号串（可含 w/W 时长修饰），内核同 `uuid_send_dtmf` |
+| `fs.channel.unicast` | `XNode.Unicast` | 是。RTP 绑定裸 socket 对（ESL sendmsg unicast 语义），`local_ip/port`、`remote_ip/port`、`transport`（udp/tcp/tcp_tls）、`flags` |
+| `fs.channel.nomedia` | `XNode.Nomedia` | 是。代理媒体重配（ESL sendmsg nomedia 语义，SMF_REBRIDGE） |
+| `fs.channel.xferext` | `XNode.XferExt` | 是。转移到一组应用构成的临时 extension（ESL sendmsg xferext 语义），`apps` 为 `"app args"` 字符串数组；shell/解释器应用同 NativeApp 拒绝 |
 
 未列出的方法返回 501。入站正文超过 1MiB 返回 400 `payload too large`。
 
@@ -243,6 +248,9 @@ result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400
 | XNode.Dial | 外呼（bgapi originate，立即回 202 + job_uuid，结果走 Event.Result） |
 | XNode.JStatus | 节点状态：sessions/peak/sps/uptime/version |
 | XNode.Play / Stop / Broadcast | 放音 / 停止（打断当前放音与广播，uuid_break 语义）/ 广播媒体。`file` 中的 `::`（app::args 注入形式）被拒绝（400） |
+| XNode.SendDTMF / fs.channel.senddtmf | 发送 DTMF 到对端（uuid_send_dtmf 内核）。v2.7.0 |
+| XNode.Unicast / Nomedia / XferExt | ESL sendmsg 三兄弟的等价物：RTP 裸 socket 绑定 / 代理媒体 / 转移到应用列表。v2.7.0 |
+| XNode.BgAPI / fs.native.bgapi | 异步 native api（bgapi 语义）：202 + job_uuid，输出走 Event.Result；受 allow-native-api 门控。v2.7.0 |
 | XNode.NativeApp / NativeAPI / NativeJSAPI | NativeApp 需 owner，把 `cmd::args` 排进会话线程后立即返回，不等应用跑完；`system`/`bg_system`/`expand` 及解释器类应用（lua/jsrun/python…）一律 403。NativeAPI / NativeJSAPI 默认关闭，见 `allow-native-api` |
 | Event.Channel / Event.CDR / Event.Result / Event.OwnerLost / Event.Detected | 事件与异步结果；Event.Detected 承载 DTMF（type=dtmf）与 ASR 结果（type=asr） |
 
@@ -250,7 +258,11 @@ result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400
 
 **所有权租约**（`owner-lease-ttl > 0` 时启用）：Accept/Dial 成功即起租；此后每一个成功的 owner 控制请求（含 `fs.channel.touch`）都会把租约顺延一个 ttl。连续 N 秒没有任何 owner 活动，通道绑定被释放并广播 `Event.OwnerLost`（原 owner 信箱 + `event.ownerlost` 公共主题），备用控制器可重新 Accept。外呼尚未 ringing 完成的 uuid（session 还不存在）不会被释放，租约顺延。建议 ttl 大于最长的 Dial 超时。owner 掉线后通道保持运行不受影响，只是控制权回到可接管状态——这是"controller 死了通道还能救"的兜底。
 
-**未实现（规划中）**：Conference 系列、MediaFork。DTMF 与 ASR 已由 `Event.Detected` 事件驱动提供（ASR 见上文两层集成），不再规划阻塞式的 ReadDTMF/DetectSpeech；Transfer/Hold/Mute/ThreeWay/UnBridge2 已实现。NativeApp 在通道已被 Accept 后仍可把 dialplan app 排进该通道的会话线程。
+**未实现（规划中）**：Conference 系列、MediaFork。
+
+**刻意不实现**：`sendevent`（事件注入）。ESL 允许任何已认证连接向事件总线伪造任意事件（含 CUSTOM）；在 NATS 上等价于“任何控制器可伪造 `Event.Channel` 与节点事件”，与本模块“所有权门禁 + 应用黑名单”的价值主张冲突。需要事件注入的集成应通过受 `allow-native-api` 门控的通道另行实现。
+
+**v2.7.0：ESL 功能平替补全**。5 个缺口方法（上表）落地后，应用集成层面 ESL 的能力 mod_nats 均已覆盖：任意 API（`fs.native.api`/`fs.native.bgapi`）、任意应用（`XNode.NativeApp`/`XNode.XferExt`）、事件流（天然更强：公共主题 + 信箱定向，无需 event/filter）、通道控制专用方法、unicast/nomedia。运维通道（fs_cli）建议保留 mod_event_socket 仅绑 127.0.0.1——职责分离，不是平替缺口。DTMF 与 ASR 已由 `Event.Detected` 事件驱动提供（ASR 见上文两层集成），不再规划阻塞式的 ReadDTMF/DetectSpeech；Transfer/Hold/Mute/ThreeWay/UnBridge2 已实现。NativeApp 在通道已被 Accept 后仍可把 dialplan app 排进该通道的会话线程。
 
 **未 Accept 的通道拒绝控制方法**（400 `channel not accepted`）。`fs.channel.accept` 之后只有 owner 可以控制。`fs.channel.observe` 在 Accept 之前也可以订阅信箱。
 

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://freeswitch.org/mod_nats/schema/catalog.json",
   "title": "mod_nats wire catalog",
-  "description": "JSON-RPC 2.0 methods and events for mod_nats protocol 2.6.0. Canonical names are fs.*; XNode.* aliases are accepted when compat-xcc is on. Requests go to {prefix}node.{node_uuid}. Owner and observer events go to {prefix}ctrl.{ctrl_uuid}.",
+  "description": "JSON-RPC 2.0 methods and events for mod_nats protocol 2.7.0. Canonical names are fs.*; XNode.* aliases are accepted when compat-xcc is on. Requests go to {prefix}node.{node_uuid}. Owner and observer events go to {prefix}ctrl.{ctrl_uuid}.",
   "type": "object",
   "$defs": {
     "rpcId": {
@@ -232,6 +232,55 @@
       "properties": {
         "cmd": { "type": "string", "minLength": 1 },
         "args": { "type": "string" }
+      }
+    },
+    "fs.native.bgapi": {
+      "type": "object",
+      "description": "Async native api with bgapi semantics: 202 + job_uuid now, Event.Result (original rpc id, job_uuid, command output in data) on the controller mailbox when done. Gated by allow-native-api like fs.native.api.",
+      "required": ["cmd"],
+      "properties": {
+        "cmd": { "type": "string", "minLength": 1 },
+        "args": { "type": "string" }
+      }
+    },
+    "fs.channel.senddtmf": {
+      "type": "object",
+      "description": "Send DTMF digits to the channel's peer (switch_core_session_send_dtmf_string; the same engine uuid_send_dtmf uses). Only DTMF symbols and the w/W duration modifiers are accepted.",
+      "required": ["uuid", "dtmf"],
+      "properties": {
+        "uuid": { "$ref": "#/$defs/uuid" },
+        "dtmf": { "type": "string", "pattern": "^[0-9*#ABCDabcdwW]+$" }
+      }
+    },
+    "fs.channel.unicast": {
+      "type": "object",
+      "description": "Bind the channel's RTP to a raw socket pair (switch_ivr_activate_unicast; ESL sendmsg unicast semantics). Defaults: loopback ips, ports 8025/8026, udp.",
+      "required": ["uuid"],
+      "properties": {
+        "uuid": { "$ref": "#/$defs/uuid" },
+        "local_ip": { "type": "string" },
+        "local_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "remote_ip": { "type": "string" },
+        "remote_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "transport": { "enum": ["udp", "tcp", "tcp_tls"] },
+        "flags": { "type": "string" }
+      }
+    },
+    "fs.channel.nomedia": {
+      "type": "object",
+      "description": "Proxy-media reconfiguration (switch_ivr_nomedia with SMF_REBRIDGE; ESL sendmsg nomedia semantics).",
+      "required": ["uuid"],
+      "properties": {
+        "uuid": { "$ref": "#/$defs/uuid" }
+      }
+    },
+    "fs.channel.xferext": {
+      "type": "object",
+      "description": "Transfer the channel to a caller extension built from an application list (ESL sendmsg xferext semantics). Shell/interpreter apps and hook-variable writes through the set/export apps are refused.",
+      "required": ["uuid", "apps"],
+      "properties": {
+        "uuid": { "$ref": "#/$defs/uuid" },
+        "apps": { "type": "array", "minItems": 1, "items": { "type": "string", "description": "app arg entry; a bare string is an app without args" } }
       }
     },
     "fs.native.jsapi": {

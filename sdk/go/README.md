@@ -1,7 +1,7 @@
 # modnats-go
 
 Go client for the [mod_nats](../../README.md) control plane of FreeSWITCH
-(wire protocol 2.6.0). One `Client` talks to one FreeSWITCH node over NATS
+(wire protocol 2.7.0). One `Client` talks to one FreeSWITCH node over NATS
 with JSON-RPC 2.0; media never flows through NATS.
 
 ```go

@@ -233,6 +233,63 @@ func (c *Client) GetChannelData(ctx context.Context, uuid string) (*Result, map[
 	return res, data.Data, err
 }
 
+
+// SendDTMF sends DTMF digits to the channel's peer (uuid_send_dtmf
+// semantics). w/W set inter-digit duration.
+func (c *Client) SendDTMF(ctx context.Context, uuid, digits string) (*Result, error) {
+	return c.request(ctx, c.methodName("fs.channel.senddtmf", "XNode.SendDTMF"),
+		map[string]interface{}{"uuid": uuid, "dtmf": digits}, nil)
+}
+
+// Unicast binds the channel's RTP to a raw socket pair (ESL sendmsg unicast
+// semantics). Empty values fall back to the loopback/8025/8026/udp defaults.
+func (c *Client) Unicast(ctx context.Context, uuid, localIP string, localPort int, remoteIP string, remotePort int, transport, flags string) (*Result, error) {
+	p := map[string]interface{}{"uuid": uuid}
+	if localIP != "" {
+		p["local_ip"] = localIP
+	}
+	if localPort > 0 {
+		p["local_port"] = localPort
+	}
+	if remoteIP != "" {
+		p["remote_ip"] = remoteIP
+	}
+	if remotePort > 0 {
+		p["remote_port"] = remotePort
+	}
+	if transport != "" {
+		p["transport"] = transport
+	}
+	if flags != "" {
+		p["flags"] = flags
+	}
+	return c.request(ctx, c.methodName("fs.channel.unicast", "XNode.Unicast"), p, nil)
+}
+
+// Nomedia reconfigures the channel for proxy media (ESL sendmsg nomedia).
+func (c *Client) Nomedia(ctx context.Context, uuid string) (*Result, error) {
+	return c.request(ctx, c.methodName("fs.channel.nomedia", "XNode.Nomedia"),
+		map[string]interface{}{"uuid": uuid}, nil)
+}
+
+// XferExt transfers the channel to an extension built from apps ("app arg"
+// entries, a bare string is an app without args).
+func (c *Client) XferExt(ctx context.Context, uuid string, apps ...string) (*Result, error) {
+	return c.request(ctx, c.methodName("fs.channel.xferext", "XNode.XferExt"),
+		map[string]interface{}{"uuid": uuid, "apps": apps}, nil)
+}
+
+// BgAPI runs an api command asynchronously (bgapi semantics): the Result is
+// the 202 ack carrying JobUUID; the command output arrives as Event.Result
+// on the mailbox. Gated by allow-native-api on the node.
+func (c *Client) BgAPI(ctx context.Context, cmd, args string) (*Result, error) {
+	p := map[string]interface{}{"cmd": cmd}
+	if args != "" {
+		p["args"] = args
+	}
+	return c.request(ctx, c.methodName("fs.native.bgapi", "XNode.BgAPI"), p, nil)
+}
+
 // NativeApp queues a dialplan application on the channel session. The 200
 // means queued, not finished.
 func (c *Client) NativeApp(ctx context.Context, uuid, cmd, args string) (*Result, error) {

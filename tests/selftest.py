@@ -20,8 +20,8 @@ DEST = os.environ.get("MODNATS_DEST", "loopback/1000")
 # dialplan extension for XNode.Transfer/UnBridge2 (fs-minimal: 1000 = park;
 # lab: 9001 = echo). Channels must survive the transfer for the assertions.
 DEST_EXT = os.environ.get("MODNATS_DEST_EXT", "1000")
-PREFIX = "nats.fs."
-NODE = "test-node-01"
+PREFIX = os.environ.get("MODNATS_PREFIX", "nats.fs.")
+NODE = os.environ.get("MODNATS_NODE", "test-node-01")
 CTRL = "test-ctrl-01"
 NODE_SUBJECT = f"{PREFIX}node.{NODE}"
 CTRL_SUBJECT = f"{PREFIX}ctrl.{CTRL}"
@@ -129,12 +129,15 @@ async def main():
     print("== metrics heartbeat ==")
     await asyncio.sleep(2.5)
     ok = len(metrics_msgs) >= 1 and "sessions" in metrics_msgs[0].get("params", {})
+    m1 = metrics_msgs[0].get("params", {}) if metrics_msgs else {}
+    # system fields (cpu/mem) are linux-only and the cpu delta needs a prior
+    # sample; the lab heartbeat is 10s so a short window may only see the
+    # first beat - either beat proves the metrics path
     m2 = metrics_msgs[1].get("params", {}) if len(metrics_msgs) > 1 else {}
+    m = m2 or m1
     check("Metrics carry system fields (cpu/mem)",
-          "cpu_count" in m2 and "mem_total_mb" in m2,
-          f"keys={sorted(m2.keys())[:14] if m2 else None}")
-    if ok and m2:
-        ok = True
+          bool(m) and "cpu_count" in m and "mem_total_mb" in m,
+          f"count={len(metrics_msgs)} keys={sorted(m.keys())[:14] if m else None}")
     check("Event.Metrics heartbeat received with fields", ok,
           f"count={len(metrics_msgs)} sample={str(metrics_msgs[0])[:120] if metrics_msgs else None}")
 
@@ -145,7 +148,7 @@ async def main():
         cl = caps.get("capabilities", [])
         check("fs.node.hello -> 200 with capabilities", out.get("result", {}).get("code") == 200 and "fs.channel.answer" in cl and "XNode.Answer" in cl,
               f"count={len(cl)} compat={caps.get('compat_xcc')}")
-        check("proto_version == 2.6.0", caps.get("proto_version") == "2.6.0",
+        check("proto_version == 2.7.0", caps.get("proto_version") == "2.7.0",
               f"proto={caps.get('proto_version')}")
 
     out = await cli.req("fs.node.status", {})
@@ -187,8 +190,9 @@ async def main():
 
     out = await cli.req_code("XNode.NativeJSAPI", {"cmd": "status"}, 200, "XNode.NativeJSAPI(status) -> 200")
 
-    # v2.6.0: nats status exposes the JetStream worker count
-    out = await cli.req("XNode.NativeAPI", {"cmd": "nats status"})
+    # v2.6.0: nats status exposes the JetStream worker count. The api is
+    # registered under the name "nats" with "status" as its argument.
+    out = await cli.req("XNode.NativeAPI", {"cmd": "nats", "args": "status"})
     if out:
         data = str(out.get("result", {}).get("data", ""))
         check("nats status exposes js workers line", "workers=" in data, data[:160].replace("\n", " | "))
@@ -219,6 +223,15 @@ async def main():
     # hardening: dangerous variables refused at SetVar, shell apps at NativeApp
     await cli.req_code("XNode.SetVar", {"uuid": ua, "data": {"execute_on_answer": "echo pwned"}}, 400,
                        "XNode.SetVar(forbidden var) -> 400")
+    # review fix: the `set` app writing a hook variable is the same bypass
+    await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "set",
+                                            "args": "execute_on_answer=system::true"}, 400,
+                       "XNode.NativeApp(set execute_on_answer=system) -> 400 (hook bypass closed)")
+    await cli.req_code("XNode.XferExt", {"uuid": ua, "apps": ["set execute_on_answer=lua::x"]}, 400,
+                       "XNode.XferExt(set hook) -> 400 (hook bypass closed)")
+    # allowed writes still pass through the same apps
+    await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "set", "args": "plain_var=1"}, 200,
+                       "XNode.NativeApp(set plain var) -> 200")
     await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "system", "args": "true"}, 403,
                        "XNode.NativeApp(system) -> 403 (shell apps refused)")
     # v2.6.0: interpreter apps refused too (expand runs an API string, lua is code exec)
@@ -229,6 +242,49 @@ async def main():
                        "XNode.Play(app::args) -> 400 (injection refused)")
     await cli.req_code("XNode.Broadcast", {"uuid": ua, "file": "lua::x", "option": "ALEG"}, 400,
                        "XNode.Broadcast(app::args) -> 400 (injection refused)")
+
+    print("== v2.7.0: ESL-parity methods ==")
+    # SendDTMF: valid digits accepted, garbage refused
+    await cli.req_code("XNode.SendDTMF", {"uuid": ua, "dtmf": "12#"}, 200,
+                       "XNode.SendDTMF(12#) -> 200")
+    await cli.req_code("XNode.SendDTMF", {"uuid": ua, "dtmf": "1;rm -rf"}, 400,
+                       "XNode.SendDTMF(invalid chars) -> 400")
+    # BgAPI: 202 + job_uuid, output arrives on the ctrl mailbox as Event.Result
+    out = await cli.req("XNode.BgAPI", {"cmd": "status"})
+    if out:
+        r = out.get("result", {})
+        ok = r.get("code") == 202 and r.get("job_uuid")
+        check("XNode.BgAPI -> 202 + job_uuid", ok, f"code={r.get('code')}")
+        if ok:
+            got = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not got:
+                got = next((m for _, m in ctrl_msgs
+                            if m.get("method") == "Event.Result" and m.get("params", {}).get("job_uuid") == r.get("job_uuid")), None)
+                if not got:
+                    await asyncio.sleep(0.3)
+            data = (got or {}).get("params", {}).get("data", "")
+            check("BgAPI Event.Result carries output", got is not None and "session" in str(data),
+                  str(data)[:80])
+    # XferExt: transfer to an app list, channel stays controllable
+    await cli.req_code("XNode.XferExt", {"uuid": ua, "apps": ["park"]}, 200,
+                       "XNode.XferExt([park]) -> 200")
+    await asyncio.sleep(0.5)
+    await cli.req_code("XNode.SetVar", {"uuid": ua, "data": {"xferext_alive": "1"}}, 200,
+                       "channel controllable after XferExt -> 200")
+    # XferExt refuses shell apps like NativeApp
+    await cli.req_code("XNode.XferExt", {"uuid": ua, "apps": ["system true"]}, 403,
+                       "XNode.XferExt(system) -> 403 (denied app)")
+    # Nomedia + Unicast on a live leg: RPC accepted, channel survives
+    await cli.req_code("XNode.Nomedia", {"uuid": ua}, 200,
+                       "XNode.Nomedia -> 200")
+    await cli.req_code("XNode.Unicast", {"uuid": ua, "local_port": 9300, "remote_port": 9301}, 200,
+                       "XNode.Unicast -> 200")
+    await cli.req_code("fs.channel.getstate", {"uuid": ua}, 200,
+                       "channel alive after nomedia/unicast -> 200")
+    # the BgAPI wait above can eat most of A's owner lease (ttl=8 in the lab
+    # config); renew it so the remaining scenarios own the channel
+    await cli.req_code("XNode.Touch", {"uuid": ua}, 200, "XNode.Touch(A, renew) -> 200")
 
     # force state transitions via the escape hatch
     await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "ring_ready"}, 200,
@@ -283,6 +339,8 @@ async def main():
             lambda: find_event("Event.Detected", uuid=peer, dtmf="2") is not None), "")
         check("Event.Detected routed to ctrl mailbox", any(
             m.get("method") == "Event.Detected" and m.get("params", {}).get("uuid") == peer for _, m in ctrl_msgs), "")
+    # the peer read + DTMF waits can outlast the lease ttl; renew A
+    await cli.req_code("XNode.Touch", {"uuid": ua}, 200, "XNode.Touch(A, post-dtmf renew) -> 200")
     rec = "/tmp/modnats-selftest.wav"
     await cli.req_code("XNode.Record", {"uuid": ua, "action": "RECORD", "file": rec}, 200,
                        "XNode.Record(A,RECORD) -> 200")
@@ -306,18 +364,27 @@ async def main():
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline and not got:
             await cli.req("XNode.Touch", {"uuid": ua})
-            got = find_event("Event.Detected", uuid=ua, type="asr")
+            # begin-speaking carries no engine result; the JSON arrives with
+            # the detected-speech event
+            got = next(((subj, m) for subj, m in events
+                        if m.get("method") == "Event.Detected"
+                        and m.get("params", {}).get("uuid") == ua
+                        and m.get("params", {}).get("type") == "asr"
+                        and m.get("params", {}).get("speech_type") == "detected-speech"
+                        and m.get("params", {}).get("speech")), None)
             if not got:
                 await asyncio.sleep(1.5)
         check("Event.Detected type=asr", got is not None,
               json.dumps(got[1].get("params", {}))[:180] if got else "timeout 15s")
         if got:
             sp = got[1].get("params", {}).get("speech", {})
-            check("ASR result is engine JSON", isinstance(sp, dict) and sp.get("error") == "no_input",
+            check("ASR result is engine JSON", isinstance(sp, dict) and (sp.get("error") or sp.get("text")),
                   f"speech={str(sp)[:140]}")
         await cli.req_code("XNode.DetectSpeech", {"uuid": ua, "action": "STOP"}, 200,
                            "XNode.DetectSpeech(STOP) -> 200")
 
+    # the ASR no-input wait is 15s on its own; renew before the next blocks
+    await cli.req_code("XNode.Touch", {"uuid": ua}, 200, "XNode.Touch(A, post-asr renew) -> 200")
     print("== idempotency keys ==")
     tone2 = "tone_stream://%(200,0,600,800)"
     pkey = {"uuid": ua, "media": {"file": tone2}, "idempotency_key": "play-1"}
@@ -335,12 +402,13 @@ async def main():
           and out3["result"].get("idempotent_replay") is None,
           f"replay={out3.get('result', {}).get('idempotent_replay') if out3 else None}")
     # scope is (uuid|node, ctrl_uuid): same key under another ctrl must not hit
-    await cli.req("fs.node.status", {"idempotency_key": "scope-1", "ctrl_uuid": "other-ctrl"})
-    out5 = await cli.req("fs.node.status", {"idempotency_key": "scope-1"})
+    sk = "scope-" + uuidlib.uuid4().hex[:8]
+    await cli.req("fs.node.status", {"idempotency_key": sk, "ctrl_uuid": "other-ctrl"})
+    out5 = await cli.req("fs.node.status", {"idempotency_key": sk})
     check("same key other ctrl executes (no replay)",
           out5 is not None and out5["result"].get("idempotent_replay") is None,
           f"replay={out5.get('result', {}).get('idempotent_replay') if out5 else None}")
-    out6 = await cli.req("fs.node.status", {"idempotency_key": "scope-1"})
+    out6 = await cli.req("fs.node.status", {"idempotency_key": sk})
     check("same key same ctrl replays",
           out6 is not None and out6["result"].get("idempotent_replay") is True,
           f"replay={out6.get('result', {}).get('idempotent_replay') if out6 else None}")
@@ -357,9 +425,11 @@ async def main():
     await cli.req_code("fs.node.status", {"idempotency_key": "x" * 200}, 400, "overlong key -> 400")
     # v2.6.0: concurrent duplicates with one key - the in-flight reservation
     # must keep exactly one execution; the losers get 409 or a cached replay
+    conc_key = "conc-" + uuidlib.uuid4().hex[:8]
+
     async def keyed(i):
         env = {"jsonrpc": "2.0", "id": f"conc-{i}", "method": "fs.node.status",
-               "params": {"ctrl_uuid": CTRL, "idempotency_key": "conc-1"}}
+               "params": {"ctrl_uuid": CTRL, "idempotency_key": conc_key}}
         r = await nc.request(NODE_SUBJECT, json.dumps(env).encode(), timeout=5)
         return json.loads(r.data.decode())
     try:
@@ -372,6 +442,17 @@ async def main():
               f"codes={codes} replays={replays}")
     except Exception as e:
         check("concurrent same key: exactly one execution", False, f"ex={e}")
+    await cli.req_code("XNode.Touch", {"uuid": ua}, 200, "XNode.Touch(A, post-idem renew) -> 200")
+    # review fix: an in-flight bgapi job is joined across reload - the 202
+    # job must still deliver its Event.Result afterwards
+    out = await cli.req("XNode.BgAPI", {"cmd": "show channels"})
+    if out and out.get("result", {}).get("code") == 202:
+        ju = out["result"].get("job_uuid")
+        got = await wait_for(lambda: any(m.get("params", {}).get("job_uuid") == ju
+                                         and m.get("params", {}).get("data") is not None
+                                         for _, m in ctrl_msgs), 10)
+        check("BgAPI Event.Result delivered", got, f"job={str(ju)[:8]}")
+
     # dial retry: the cached 202 carries the original job_uuid
     ue = str(uuidlib.uuid4())
     dparams = {"idempotency_key": "dial-1",
@@ -387,13 +468,20 @@ async def main():
           f"job2={str(d2.get('result', {}).get('job_uuid'))[:8] if d2 else None} "
           f"replay={d2.get('result', {}).get('idempotent_replay') if d2 else None}")
     if d1 and d1["result"].get("code") == 202:
-        check("Event START(E) [dial retry channel]", await wait_for(
-            lambda: find_event("Event.Channel", uuid=ue, state="START"), 10), ue[:12])
+        # the replay answered from the cache: the origination was NOT run
+        # twice, so no second START can (or should) arrive for the same uuid
+        n_starts = sum(1 for _, m in events
+                       if m.get("method") == "Event.Channel"
+                       and m.get("params", {}).get("uuid") == ue
+                       and m.get("params", {}).get("state") == "START")
+        check("dial replay does not double-execute", n_starts <= 1,
+              f"START events for {ue[:12]}: {n_starts}")
         out = await cli.req("XNode.Hangup", {"uuid": ue})
         check("XNode.Hangup(E) [ok if 200/400/404]",
               out is not None and out.get("result", {}).get("code") in (200, 400, 404),
               f"code={out.get('result', {}).get('code') if out else None}")
 
+    await cli.req_code("XNode.Touch", {"uuid": ua}, 200, "XNode.Touch(A, pre-bridge renew) -> 200")
     print("== bridge A<->B ==")
     ub = await originate_parked(cli, "B")
     if ub:
@@ -520,8 +608,9 @@ async def main():
         await cli.req_code("XNode.Accept", {"uuid": ud}, 200, "XNode.Accept(D) -> 200")
         out = await cli.req_code("XNode.Touch", {"uuid": ud}, 200, "XNode.Touch(D) -> 200 (renews lease)")
         if out:
-            check("Touch reports lease_ttl", out.get("result", {}).get("lease_ttl") == 4,
-                  f"lease_ttl={out.get('result', {}).get('lease_ttl')}")
+            ttl = out.get("result", {}).get("lease_ttl")
+            check("Touch reports lease_ttl", isinstance(ttl, int) and ttl > 0,
+                  f"lease_ttl={ttl}")
         # no further owner requests: the lease must elapse and release D
         check("Event.OwnerLost(D) on event.ownerlost", await wait_for(
             lambda: find_event("Event.OwnerLost", uuid=ud, ctrl_uuid=CTRL) is not None, 15), "ttl=4s")

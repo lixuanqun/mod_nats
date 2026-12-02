@@ -1,5 +1,5 @@
 // Package modnats is a Go client for the mod_nats control plane of
-// FreeSWITCH (protocol 2.6.0). One Client talks to one FreeSWITCH node
+// FreeSWITCH (protocol 2.7.0). One Client talks to one FreeSWITCH node
 // over NATS using JSON-RPC 2.0; XNode.* aliases are sent by default and
 // can be switched to the canonical fs.* names.
 //
