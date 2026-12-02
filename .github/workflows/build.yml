@@ -87,12 +87,16 @@ jobs:
           cd /tmp/freeswitch
           make -j"$(nproc)" mod_nats
           find src/mod/event_handlers/mod_nats -name '*.so*' -o -name '*.la' | xargs ls -la
+          # upload-artifact resolves its glob from the runner's workspace, not
+          # the job container's /tmp: stage the binary into the workspace first
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cp -a src/mod/event_handlers/mod_nats/.libs/mod_nats.so* "$GITHUB_WORKSPACE/artifacts/"
 
       - name: Upload module artifact
         uses: actions/upload-artifact@v4
         with:
           name: mod_nats-${{ inputs.freeswitch_ref || 'master' }}-linux
-          path: /tmp/freeswitch/src/mod/event_handlers/mod_nats/.libs/mod_nats.so*
+          path: artifacts/mod_nats.so*
           if-no-files-found: error
 
   go-sdk:
