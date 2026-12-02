@@ -88,7 +88,7 @@ NATS 消息总线集成模块。为 FreeSWITCH 提供通用的呼叫控制面、
    make mod_nats-install
    ```
 
-   Windows 的 `.vcxproj` 还没有。
+   Windows：仓库带 `windows/mod_nats.2017.vcxproj`（libnats 来自 vcpkg 的 `nats.c:x64-windows`），把它随本目录放进 FS 树即可加入 solution；注意该工程尚未在任何 CI 上构建过。
 
 4. **放配置。** 把本仓库根目录的 `nats.conf.xml` 拷到运行配置的 `autoload_configs/`。至少改这几项：
 
@@ -179,7 +179,7 @@ nats sub 'nats.fs.ctrl.>'       # 信箱：通道事件与 Event.Result
 | `fs.channel.record` | `XNode.Record` | 是。`action` RECORD/STOP/PAUSE/RESUME/MASK/UNMASK，`file` 是录音键（STOP 要传同一路径） |
 | `fs.channel.detectspeech` | `XNode.DetectSpeech` | 是。`engine`+`grammar` 启动后台识别（action STOP/PAUSE/RESUME），结果走 `Event.Detected`(type=asr) |
 | `fs.channel.transfer` | `XNode.Transfer` | 是。`dest`（必填）+`dialplan`/`context`，盲转移 |
-| `fs.channel.hold` | `XNode.Hold` | 是。action HOLD/UNHOLD，静默 hold（不向对端广播 MOH） |
+| `fs.channel.hold` | `XNode.Hold` | 是。action HOLD/UNHOLD，静默 hold（不向对端广播 MOH，与 threeway 的挂起语义一致） |
 | `fs.channel.mute` | `XNode.Mute` | 是。`mute`（默认 true）/`level` read/write/both |
 | `fs.channel.threeway` | `XNode.ThreeWay` | 是。`b_uuid`：原对端被静默 hold 并记录在绑定上，F 与 b_uuid 桥接 |
 | `fs.channel.unbridge2` | `XNode.UnBridge2` | 是。`b_uuid`+`dest`（必填）：双腿预置 `park_after_bridge` 后转移到 dest，消除拆桥竞态；threeway 挂起的原对端被 unhold |
@@ -212,14 +212,15 @@ nats sub 'nats.fs.ctrl.>'       # 信箱：通道事件与 Event.Result
  "params":{"node_uuid":"...","uuid":"...","state":"ANSWERED","caller_id_number":"1000",...}}
 ```
 
-result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400 拒绝 / 403 功能关闭或不允许 / 404 通道不存在 / 419 已被其他控制器接管 / 500 内部错误 / 501 未实现。
+result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400 拒绝 / 403 功能关闭或不允许 / 404 通道不存在 / 409 同键请求正在执行（幂等预留）/ 419 已被其他控制器接管 / 500 内部错误 / 501 未实现。
 
 ### 幂等键（重试安全）
 
 所有方法都接受可选的 `idempotency_key`（1–128 字符，放在 params 里），控制器超时重试时带上同一个 key 即可防止重复执行：
 
-- **作用域**是 `(params.uuid, ctrl_uuid)`：同一控制器对同一目标重试同一 key 才命中；不同控制器、不同通道互不影响。无 `uuid` 的方法（JStatus、Dial 等）作用域是节点级。
+- **作用域**是 `(params.uuid, ctrl_uuid, method)`：同一控制器对同一目标重试同一 key 且同一方法才命中；不同控制器、不同通道、不同方法互不影响。无 `uuid` 的方法（JStatus、Dial 等）作用域是节点级。
 - **命中**时不执行方法，直接返回上次结果，并带 `idempotent_replay: true`。
+- **并发去重**：同 key 的请求正在另一条 worker 上执行时，新请求返回 409 `duplicate request in flight`（而不是双执行——Dial 双 job 正是此前会发生的）。
 - **只缓存 2xx**：失败不缓存，重试会重新执行（失败的尝试可以安全重试）。
 - **外呼的异步语义**：重试返回原始的 202 + job_uuid 回执，不是呼叫的最终结果——`origination_uuid` 预占保证了同一 uuid 不会被拨两次。
 - 天然幂等无需 key：Answer / Hangup / Stop / SetVar / GetVar / GetState / GetChannelData / Touch / JStatus / observe。建议带 key：Play / Broadcast / Record(RECORD) / DetectSpeech(START) / Dial。
@@ -233,16 +234,16 @@ result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400
 | XNode.Touch / fs.channel.touch | 显式续租。响应带 `lease_ttl`（租约开启时） |
 | fs.channel.observe / unobserve | 观察者：不获得控制权。`event-routing` 为 `mailbox` 或 `both` 时，事件进入该 ctrl 信箱。每通道最多 32 个 |
 | XNode.Answer / Hangup | 应答 / 挂机。必须先 Accept；非 owner 返回 419 |
-| XNode.Play / Stop / Broadcast | 放音 / 停止放音 / 广播媒体 |
 | XNode.Record | 通道录音：RECORD/STOP/PAUSE/RESUME/MASK/UNMASK，`file` 为录音键。路径含 `..` 拒绝 |
 | XNode.DetectSpeech | 后台语音识别启停：`engine`/`grammar`/`params`/`dest`，引擎是任何实现了核心 `switch_asr_interface` 的模块（mod_test、mod_pocketsphinx、mod_unimrcp…）。结果以 `Event.Detected`(type=asr) 推送，见下文"ASR 集成" |
 | XNode.Transfer / Hold / Mute | 盲转移（dest 必填）、静默 hold/unhold、媒体 mute/unmute（read/write/both） |
 | XNode.ThreeWay / UnBridge2 | 三方：原对端静默 hold 并记忆，桥入 b_uuid；UnBridge2 双腿预置 `park_after_bridge` 后转移到 dest（必填，建议 answer+park extension）拆散通话并 unhold 原对端 |
-| XNode.Bridge / ChannelBridge | 桥接两条通道 |
+| XNode.Bridge | 桥接两条通道 |
 | XNode.SetVar / GetVar / GetState / GetChannelData | 变量与状态读写 |
 | XNode.Dial | 外呼（bgapi originate，立即回 202 + job_uuid，结果走 Event.Result） |
 | XNode.JStatus | 节点状态：sessions/peak/sps/uptime/version |
-| XNode.NativeApp / NativeAPI / NativeJSAPI | NativeApp 需 owner，把 `cmd::args` 排进会话线程后立即返回，不等应用跑完。NativeAPI / NativeJSAPI 默认关闭，见 `allow-native-api` |
+| XNode.Play / Stop / Broadcast | 放音 / 停止（打断当前放音与广播，uuid_break 语义）/ 广播媒体。`file` 中的 `::`（app::args 注入形式）被拒绝（400） |
+| XNode.NativeApp / NativeAPI / NativeJSAPI | NativeApp 需 owner，把 `cmd::args` 排进会话线程后立即返回，不等应用跑完；`system`/`bg_system`/`expand` 及解释器类应用（lua/jsrun/python…）一律 403。NativeAPI / NativeJSAPI 默认关闭，见 `allow-native-api` |
 | Event.Channel / Event.CDR / Event.Result / Event.OwnerLost / Event.Detected | 事件与异步结果；Event.Detected 承载 DTMF（type=dtmf）与 ASR 结果（type=asr） |
 
 **ASR 集成（两层）**：mod_nats 是控制面，音频永不进总线。第一层，引擎在 FS 内部：`XNode.DetectSpeech` 调核心 `switch_ivr_detect_speech` API，由已加载的 ASR 模块干活（mod_pocketsphinx 本地识别、mod_unimrcp 经 MRCPv2 对接引擎服务器等），`SWITCH_EVENT_DETECTED_SPEECH` 转发为 `Event.Detected`(type=asr)——mod_nats 不链接任何引擎，换引擎零改动。第二层，引擎在 FS 外部：mod_audio_fork 一类把媒体经 WebSocket 送到云 ASR，NATS 上仍只有 start/stop 控制和文本结果。两层的控制面接口完全一致。
@@ -277,6 +278,12 @@ result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400
     <!-- JetStream：流在 nats-server 上预先建好，主题与下面 subject 一致。需要 nats.c >= 3.0 -->
     <param name="js-cdr" value="false"/>
     <param name="js-metrics" value="false"/>
+    <!-- JetStream 发布线程数（1-8，默认 1）。每线程同步等 ack，吞吐上限 ≈ js-workers / ack-RTT；CDR 速率接近 1/ack-RTT 的部署调大 -->
+    <param name="js-workers" value="1"/>
+    <!-- metrics 心跳间隔（秒，0 关闭） -->
+    <param name="metrics-interval" value="0"/>
+    <!-- 是否路由 XNode.* 别名（默认开） -->
+    <param name="compat-xcc" value="true"/>
     <!-- broadcast=只发公共主题；mailbox=已接管通道只发信箱；both=两者都发（默认） -->
     <param name="event-routing" value="both"/>
     <!-- 转发全部原生 FS 事件（默认关，高 CPS 节点慎开） -->
@@ -285,7 +292,7 @@ result.code 语义：200 成功 / 202 已受理（结果走 Event.Result）/ 400
     <param name="accept-timeout" value="0"/>
     <!-- 所有权租约：owner 连续 N 秒没有成功控制请求/touch 就释放通道并广播 Event.OwnerLost，0 关闭（默认）。建议大于最长的 Dial 超时 -->
     <param name="owner-lease-ttl" value="0"/>
-    <!-- 幂等结果缓存容量（FIFO 淘汰）。重复的 (uuid, ctrl_uuid, idempotency_key) 且上次执行为 2xx 时回放缓存结果，0 关闭 -->
+    <!-- 幂等结果缓存容量（FIFO 淘汰）。重复的 (uuid, ctrl_uuid, method, idempotency_key) 且上次执行为 2xx 时回放缓存结果；同键并发请求返回 409，0 关闭 -->
     <param name="idempotency-cache-size" value="1024"/>
     <!-- fs.native.api / fs.native.jsapi。默认关 -->
     <param name="allow-native-api" value="false"/>
@@ -323,7 +330,7 @@ make mod_nats
 make mod_nats-install
 ```
 
-Windows：用 vcpkg（`vcpkg install nats.c`）或 CMake 自行构建 nats.c，工程文件待补充（.vcxproj）。
+Windows：用 vcpkg（`vcpkg install nats.c:x64-windows`）或 CMake 自行构建 nats.c，工程文件见 `windows/mod_nats.2017.vcxproj`（未在 CI 构建过）。
 
 ## 8. 快速联调
 
@@ -347,7 +354,7 @@ nats stream add FS_CDR --subjects 'nats.fs.event.cdr' --storage file --defaults
 nats stream add FS_METRICS --subjects 'nats.fs.metrics' --storage file --defaults
 ```
 
-打开 `js-cdr` / `js-metrics` 后，模块在独立线程上对这两个 subject 做同步 `js_Publish`（等待 ack 最多 1 秒）。通道事件在另一条线程上发出，不等这个 ack。stream 不存在时退回 core NATS，并在 `nats status` 的 `fallbacks` 里计数。ack 超时不重发，避免同一条 CDR 进流两次。
+打开 `js-cdr` / `js-metrics` 后，模块在独立的 JetStream 发布线程（数量 `js-workers`，默认 1）上对这两个 subject 做同步 `js_Publish`（每线程等 ack 最多 1 秒，持续吞吐上限 ≈ js-workers / ack-RTT）。通道事件在另一条线程上发出，不等这个 ack。stream 不存在时退回 core NATS，并在 `nats status` 的 `fallbacks` 里计数。ack 超时不重发，避免同一条 CDR 进流两次。
 
 线上消息形状见 `schema/catalog.json`。
 
@@ -368,7 +375,7 @@ nats stream add FS_METRICS --subjects 'nats.fs.metrics' --storage file --default
 - 未 Accept 的通道不能执行控制方法。`fs.native.api` / `fs.native.jsapi` 默认关闭。
 - **模块侧目前没有 TLS 支持**：`nats.conf.xml` 没有 TLS 参数，连接总是明文（cnats 即使以 `NATS_BUILD_WITH_TLS=ON` 构建，本模块也不会启用它）。生产部署要么把总线放在可信网段/leaf 隧道内，要么在模块实现 TLS 配置前不要让总线跨不可信网络；认证用 `credentials`（JWT/NKey 挑战签名）优于 `user`/`password`。
 - `global_params` 会写成 originate 变量，但 `execute_on_*` / `api_on_*` / `api_hangup_hook` / `exec_after_*` 会被拒绝。`setvar` 套用同一张黑名单。
-- 需要 libnats >= 3.0 才能编译。Windows 工程（.vcxproj）未创建。
+- 需要 libnats >= 3.0 才能编译。Windows 工程文件在 `windows/`（未在 CI 构建过）。
 - `nats reload` 会重绑事件订阅并应用运行期开关。连接 URL、前缀、node-uuid、账号和队列长度保持加载时的值，要改这些需要重启模块。JetStream 上下文一旦绑上就不会拆。
 - 通道事件在独立线程里序列化，只复制白名单头部。`publish-native-events` 关闭时只绑定通道状态事件，不再订阅 `SWITCH_EVENT_ALL`。打开后仍丢弃 `SWITCH_EVENT_LOG`，避免日志回流。`XNode.NativeApp` 返回 200 表示应用已排队，不表示应用已经结束。
 

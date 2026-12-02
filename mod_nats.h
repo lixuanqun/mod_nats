@@ -21,9 +21,15 @@
  * lease (2.1.0), fs.channel.record + Event.Detected DTMF (2.2.0),
  * fs.channel.detectspeech + type=asr (2.3.0), idempotency_key replays (2.4.0)
  * and the Transfer/Hold/Mute/ThreeWay/UnBridge2 leg operations. 2.5.1
- * hardens the control surface: fs.native.app refuses shell-exec apps and
- * fs.channel.setvar applies the same forbidden-variable filter as Dial. */
-#define MOD_NATS_PROTO_VERSION "2.5.1"
+ * hardens the control surface. 2.6.0 fixes media execution (Play/Broadcast/
+ * NativeApp actually queue their app now, Stop breaks playback), routes
+ * XNode.app through an interpreter deny-list, refuses app::args in media
+ * paths, fixes the js-cdr subject classification, adds ownership check for
+ * UnBridge2's b_uuid, exact JSON-RPC numeric id echo, 409 for a duplicate
+ * in-flight idempotency key, silent hold, and js-workers for JetStream
+ * publish throughput. Idempotency scope is now (uuid|node, ctrl_uuid,
+ * method, key). */
+#define MOD_NATS_PROTO_VERSION "2.6.0"
 
 #define MOD_NATS_PREFIX_MAX 64
 #define MOD_NATS_URLS_MAX 1024
@@ -150,6 +156,9 @@ struct mod_nats_globals_s {
 	int req_thread_count;
 	switch_thread_t *dial_threads[16];
 	int dial_thread_count;
+	int js_workers;					/* JetStream publisher threads (1-8); each waits on its own ack */
+	switch_thread_t *js_threads[8];
+	int js_thread_count;
 	switch_bool_t pub_stop;			/* reply + event publishers exit only after dial threads finish */
 	switch_bool_t event_stop;		/* serializer exits after the FS event bind is gone */
 
@@ -204,6 +213,10 @@ void mod_nats_proto_idem_init(void);
 void mod_nats_proto_idem_shutdown(void);
 cJSON *mod_nats_proto_idem_lookup(const char *key);
 void mod_nats_proto_idem_store(const char *key, const char *json);
+/* Reserve a key before executing (409 when another worker holds it) and
+ * release it when the execution did not produce a cacheable 2xx. */
+switch_bool_t mod_nats_proto_idem_try_reserve(const char *key);
+void mod_nats_proto_idem_release(const char *key);
 const char *mod_nats_subject_node(void);
 const char *mod_nats_subject_ctrl(const char *ctrl_uuid);
 const char *mod_nats_subject_event(const char *event_name);
@@ -243,5 +256,7 @@ void mod_nats_event_fill_channel_params(switch_event_t *event, cJSON *params, co
 
 /* mod_nats.c */
 switch_status_t mod_nats_config_reload(void);
+/* Copy urls masking embedded user:pass credentials for logs/CLI. */
+const char *mod_nats_mask_urls(char *buf, size_t buflen, const char *urls);
 
 #endif /* MOD_NATS_H */

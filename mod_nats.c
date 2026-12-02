@@ -9,11 +9,70 @@
  */
 #include "mod_nats.h"
 
+#ifdef _MSC_VER
+#define MOD_NATS_TLS __declspec(thread)
+#else
+#define MOD_NATS_TLS __thread
+#endif
+
 mod_nats_globals_t mod_nats_globals = { 0 };
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_nats_load);
 SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_nats_shutdown);
 SWITCH_MODULE_DEFINITION(mod_nats, mod_nats_load, mod_nats_shutdown, NULL);
+
+/* Copy urls into buf masking any embedded user:password credentials
+ * (nats://user:pass@host). URLs without credentials pass through untouched.
+ * buf==NULL or buflen==0 returns a shared thread-local copy - safe for one
+ * log line, not for reuse. */
+const char *mod_nats_mask_urls(char *buf, size_t buflen, const char *urls)
+{
+	static MOD_NATS_TLS char shared[MOD_NATS_URLS_MAX];
+	const char *src = zstr(urls) ? "" : urls;
+	char *dst;
+	size_t i;
+
+	if (!buf || buflen == 0) {
+		buf = shared;
+		buflen = sizeof(shared);
+	}
+	dst = buf;
+	for (i = 0; src[i] && (size_t) (dst - buf) < buflen - 1; i++) {
+		if (src[i] == '@') {
+			/* an embedded user[:pass]@ section ends here: walk back to the
+			 * "://" of this URL segment (bounded by ','); if the section
+			 * holds a ':' it is a password - blank what was already copied */
+			size_t back;
+			for (back = 0; back <= i && src[i - back] != ','; back++) {
+				if (back >= 2 && src[i - back] == ':' && src[i - back + 1] == '/' && src[i - back + 2] == '/') {
+					size_t user_start = i - back + 3;
+					size_t k;
+					int has_colon = 0;
+
+					for (k = user_start; k < i; k++) {
+						if (src[k] == ':') {
+							has_colon = 1;
+							break;
+						}
+					}
+					if (has_colon && (size_t) (dst - buf) >= i - user_start) {
+						size_t cred_len = i - user_start;
+						dst -= cred_len;
+						while (cred_len-- > 0 && (size_t) (dst - buf) < buflen - 1) {
+							*dst++ = '*';
+						}
+					}
+					break;
+				}
+			}
+			*dst++ = '@';
+			continue;
+		}
+		*dst++ = src[i];
+	}
+	*dst = '\0';
+	return buf;
+}
 
 static void free_req(mod_nats_req_t *req)
 {
@@ -64,6 +123,26 @@ static int same_cstr(const char *a, const char *b)
 		return 0;
 	}
 	return strcmp(a, b) == 0;
+}
+
+/* Wipe credentials before freeing: plain strdup/free leaves the password
+ * readable in freed heap. cdr_subject/channel_params carry no secrets. */
+static void wipe_free(char **p)
+{
+	if (p && *p) {
+		memset(*p, 0, strlen(*p));
+		free(*p);
+		*p = NULL;
+	}
+}
+
+static void free_creds(void)
+{
+	wipe_free(&mod_nats_globals.user);
+	wipe_free(&mod_nats_globals.password);
+	wipe_free(&mod_nats_globals.credentials);
+	switch_safe_free(mod_nats_globals.cdr_subject);
+	switch_safe_free(mod_nats_globals.channel_params);
 }
 
 static switch_status_t config_load(switch_bool_t reload)
@@ -174,6 +253,8 @@ static switch_status_t config_load(switch_bool_t reload)
 				mod_nats_globals.allow_native_api = switch_true(val);
 			} else if (!strcmp(name, "workers")) {
 				mod_nats_globals.workers = atoi(val);
+			} else if (!strcmp(name, "js-workers")) {
+				mod_nats_globals.js_workers = atoi(val);
 			} else if (!strcmp(name, "pub-qsize")) {
 				mod_nats_globals.pub_qlen = atoi(val);
 			} else if (!strcmp(name, "req-qsize")) {
@@ -189,8 +270,12 @@ static switch_status_t config_load(switch_bool_t reload)
 
 	if (mod_nats_globals.workers < 1) mod_nats_globals.workers = MOD_NATS_DEFAULT_WORKERS;
 	if (mod_nats_globals.workers > 16) mod_nats_globals.workers = 16;
+	if (mod_nats_globals.js_workers < 1) mod_nats_globals.js_workers = 1;
+	if (mod_nats_globals.js_workers > 8) mod_nats_globals.js_workers = 8;
 	if (mod_nats_globals.pub_qlen < 64) mod_nats_globals.pub_qlen = MOD_NATS_DEFAULT_PUB_QLEN;
+	if (mod_nats_globals.pub_qlen > 1048576) mod_nats_globals.pub_qlen = MOD_NATS_DEFAULT_PUB_QLEN;
 	if (mod_nats_globals.req_qlen < 16) mod_nats_globals.req_qlen = MOD_NATS_DEFAULT_REQ_QLEN;
+	if (mod_nats_globals.req_qlen > 1048576) mod_nats_globals.req_qlen = MOD_NATS_DEFAULT_REQ_QLEN;
 	if (mod_nats_globals.metrics_interval > 3600) mod_nats_globals.metrics_interval = 3600;
 	if (mod_nats_globals.accept_timeout_sec < 0) mod_nats_globals.accept_timeout_sec = 0;
 	if (mod_nats_globals.accept_timeout_sec > 86400) mod_nats_globals.accept_timeout_sec = 86400;
@@ -219,17 +304,17 @@ static switch_status_t config_load(switch_bool_t reload)
 			mod_nats_globals.workers = workers_save;
 			mod_nats_globals.pub_qlen = pub_save;
 			mod_nats_globals.req_qlen = req_save;
-			switch_safe_free(mod_nats_globals.user);
-			switch_safe_free(mod_nats_globals.password);
-			switch_safe_free(mod_nats_globals.credentials);
+			wipe_free(&mod_nats_globals.user);
+			wipe_free(&mod_nats_globals.password);
+			wipe_free(&mod_nats_globals.credentials);
 			mod_nats_globals.user = user_save;
 			mod_nats_globals.password = pass_save;
 			mod_nats_globals.credentials = cred_save;
 			user_save = pass_save = cred_save = NULL;
 		}
-		switch_safe_free(user_save);
-		switch_safe_free(pass_save);
-		switch_safe_free(cred_save);
+		wipe_free(&user_save);
+		wipe_free(&pass_save);
+		wipe_free(&cred_save);
 	}
 
 	return SWITCH_STATUS_SUCCESS;
@@ -269,15 +354,16 @@ static switch_status_t api_status(switch_stream_handle_t *stream)
 
 	stream->write_function(stream, "======================================\n");
 	stream->write_function(stream, "conn_state    %s\n", mod_nats_conn_state_name());
-	stream->write_function(stream, "urls          %s\n", mod_nats_globals.urls);
+	stream->write_function(stream, "urls          %s\n", mod_nats_mask_urls(NULL, 0, mod_nats_globals.urls));
 	stream->write_function(stream, "prefix        %s\n", mod_nats_globals.subject_prefix);
 	stream->write_function(stream, "node_uuid     %s\n", mod_nats_globals.node_uuid);
 	stream->write_function(stream, "listen        %s\n", mod_nats_subject_node());
-	stream->write_function(stream, "jetstream     cdr=%s metrics=%s ctx=%s fallbacks=%lu\n",
+	stream->write_function(stream, "jetstream     cdr=%s metrics=%s ctx=%s fallbacks=%lu workers=%d\n",
 						   mod_nats_globals.js_cdr ? "on" : "off",
 						   mod_nats_globals.js_metrics ? "on" : "off",
 						   mod_nats_globals.js ? "bound" : "none",
-						   (unsigned long) js_fb);
+						   (unsigned long) js_fb,
+						   mod_nats_globals.js_thread_count);
 	stream->write_function(stream, "routing       %s\n",
 						   mod_nats_globals.event_routing == EVENT_ROUTE_MAILBOX ? "mailbox" :
 						   mod_nats_globals.event_routing == EVENT_ROUTE_BOTH ? "both" : "broadcast");
@@ -298,20 +384,23 @@ static switch_status_t api_status(switch_stream_handle_t *stream)
 	stream->write_function(stream, "events out    %lu\n", (unsigned long) ev);
 	stream->write_function(stream, "dropped       %lu\n", (unsigned long) dropped);
 	stream->write_function(stream, "pub errors    %lu\n", (unsigned long) errs);
-	{
-		/* cnats drops inbound messages silently once the subscription's
-		 * pending limits are hit; surface its cumulative counter */
-		natsSubscription *sub;
-		int64_t sub_dropped = 0;
+		{
+			/* cnats drops inbound messages silently once the subscription's
+			 * pending limits are hit; surface its cumulative counter. The
+			 * reference is held only for this call - GetDropped does not
+			 * dereference anything freed later, and conn_stop detaches the
+			 * global under the mutex before destroying the object. */
+			natsSubscription *sub;
+			int64_t sub_dropped = 0;
 
-		switch_mutex_lock(mod_nats_globals.mutex);
-		sub = mod_nats_globals.sub_node;
-		switch_mutex_unlock(mod_nats_globals.mutex);
-		if (sub) {
-			natsSubscription_GetDropped(sub, &sub_dropped);
+			switch_mutex_lock(mod_nats_globals.mutex);
+			sub = mod_nats_globals.sub_node;
+			if (sub) {
+				natsSubscription_GetDropped(sub, &sub_dropped);
+			}
+			switch_mutex_unlock(mod_nats_globals.mutex);
+			stream->write_function(stream, "sub dropped   %ld\n", (long) sub_dropped);
 		}
-		stream->write_function(stream, "sub dropped   %ld\n", (long) sub_dropped);
-	}
 	stream->write_function(stream, "dial          workers=%d queued=%u\n",
 						   mod_nats_globals.dial_thread_count,
 						   mod_nats_globals.dial_queue ? switch_queue_size(mod_nats_globals.dial_queue) : 0);
@@ -334,7 +423,11 @@ SWITCH_STANDARD_API(api_function)
 	if (!strcasecmp(cmd, "status")) {
 		return api_status(stream);
 	} else if (!strcasecmp(cmd, "reload")) {
-		return mod_nats_config_reload();
+		switch_status_t st = mod_nats_config_reload();
+
+		/* the fs_cli console shows only the stream, not the return code */
+		stream->write_function(stream, "+OK nats config reloaded (conn-scoped params need a module restart)\n");
+		return st;
 	}
 
   usage:
@@ -372,12 +465,19 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_nats_load)
 	switch_mutex_init(&mod_nats_globals.chan_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_mutex_init(&mod_nats_globals.cpu_mutex, SWITCH_MUTEX_NESTED, pool);
 	switch_core_hash_init(&mod_nats_globals.chan_hash);
-	switch_queue_create(&mod_nats_globals.pub_queue, mod_nats_globals.pub_qlen, pool);
-	switch_queue_create(&mod_nats_globals.js_queue, mod_nats_globals.pub_qlen, pool);
-	switch_queue_create(&mod_nats_globals.reply_queue, mod_nats_globals.req_qlen, pool);
-	switch_queue_create(&mod_nats_globals.event_queue, mod_nats_globals.pub_qlen, pool);
-	switch_queue_create(&mod_nats_globals.req_queue, mod_nats_globals.req_qlen, pool);
-	switch_queue_create(&mod_nats_globals.dial_queue, mod_nats_globals.req_qlen, pool);
+	/* a failed queue creation would leave a NULL that publisher threads pop
+	 * from (a load-time crash of the whole switch): fail the load instead */
+	if (switch_queue_create(&mod_nats_globals.pub_queue, mod_nats_globals.pub_qlen, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_queue_create(&mod_nats_globals.js_queue, mod_nats_globals.pub_qlen, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_queue_create(&mod_nats_globals.reply_queue, mod_nats_globals.req_qlen, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_queue_create(&mod_nats_globals.event_queue, mod_nats_globals.pub_qlen, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_queue_create(&mod_nats_globals.req_queue, mod_nats_globals.req_qlen, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_queue_create(&mod_nats_globals.dial_queue, mod_nats_globals.req_qlen, pool) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  MOD_NATS_NAME " queue creation failed (pub-qsize=%d req-qsize=%d); module not loaded\n",
+						  mod_nats_globals.pub_qlen, mod_nats_globals.req_qlen);
+		return SWITCH_STATUS_FALSE;
+	}
 
 	mod_nats_proto_idem_init();
 
@@ -388,11 +488,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_nats_load)
 	if ((status = mod_nats_conn_start()) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, MOD_NATS_NAME " connection failed; module not loaded\n");
 		mod_nats_globals.running = SWITCH_FALSE;
-		switch_safe_free(mod_nats_globals.user);
-		switch_safe_free(mod_nats_globals.password);
-		switch_safe_free(mod_nats_globals.credentials);
-		switch_safe_free(mod_nats_globals.cdr_subject);
-		switch_safe_free(mod_nats_globals.channel_params);
+		free_creds();
 		mod_nats_proto_idem_shutdown();
 		switch_core_hash_destroy(&mod_nats_globals.chan_hash);
 		return SWITCH_STATUS_FALSE;
@@ -421,11 +517,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_nats_load)
 		mod_nats_methods_dial_stop();
 		mod_nats_publishers_stop();
 		mod_nats_conn_stop();
-		switch_safe_free(mod_nats_globals.user);
-		switch_safe_free(mod_nats_globals.password);
-		switch_safe_free(mod_nats_globals.credentials);
-		switch_safe_free(mod_nats_globals.cdr_subject);
-		switch_safe_free(mod_nats_globals.channel_params);
+		free_creds();
 		mod_nats_proto_idem_shutdown();
 		switch_core_hash_destroy(&mod_nats_globals.chan_hash);
 		return SWITCH_STATUS_FALSE;
@@ -468,11 +560,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_nats_shutdown)
 	 * the race crashes FreeSWITCH intermittently. OS reclaims at exit. */
 	mod_nats_conn_stop();
 
-	switch_safe_free(mod_nats_globals.user);
-	switch_safe_free(mod_nats_globals.password);
-	switch_safe_free(mod_nats_globals.credentials);
-	switch_safe_free(mod_nats_globals.cdr_subject);
-	switch_safe_free(mod_nats_globals.channel_params);
+	free_creds();
 
 	mod_nats_proto_idem_shutdown();
 	switch_core_hash_destroy(&mod_nats_globals.chan_hash);

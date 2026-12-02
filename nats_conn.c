@@ -16,14 +16,23 @@
  */
 #include "mod_nats.h"
 
+/* set under the mutex before the shared cnats objects are torn down; every
+ * dereference of nc/sub_node outside this file happens under the same mutex
+ * and checks it, so a reader either finished before teardown or sees NULL */
+static int conn_stopping = 0;
+
 static int conn_is_up(void)
 {
-	natsConnection *nc;
+	int up = 0;
 
+	/* deref under the lock: conn_stop may tear the connection down on
+	 * another thread (module unload vs a status poll) */
 	switch_mutex_lock(mod_nats_globals.mutex);
-	nc = mod_nats_globals.nc;
+	if (!conn_stopping && mod_nats_globals.nc && natsConnection_Status(mod_nats_globals.nc) == NATS_CONN_STATUS_CONNECTED) {
+		up = 1;
+	}
 	switch_mutex_unlock(mod_nats_globals.mutex);
-	return nc && natsConnection_Status(nc) == NATS_CONN_STATUS_CONNECTED;
+	return up;
 }
 
 /* Block only this message. The rest of the queue stays put until the
@@ -50,7 +59,7 @@ static int warn_due(void)
 
 static void publish_one(mod_nats_pub_t *pub, int allow_js)
 {
-	natsConnection *nc;
+	natsConnection *nc = NULL;
 
 	if (!pub) {
 		return;
@@ -61,7 +70,9 @@ static void publish_one(mod_nats_pub_t *pub, int allow_js)
 	}
 
 	switch_mutex_lock(mod_nats_globals.mutex);
-	nc = mod_nats_globals.nc;
+	if (!conn_stopping) {
+		nc = mod_nats_globals.nc;
+	}
 	switch_mutex_unlock(mod_nats_globals.mutex);
 
 	if (nc && natsConnection_Status(nc) == NATS_CONN_STATUS_CONNECTED) {
@@ -350,36 +361,74 @@ const char *mod_nats_conn_state_name(void)
 	return "DOWN";
 }
 
+/* Runs on cnats async threads: log only, no module state touched. */
+static void conn_disconnected_cb(natsConnection *nc, void *closure)
+{
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+					  MOD_NATS_NAME " connection lost; publishing pauses until reconnect\n");
+}
+
+static void conn_reconnected_cb(natsConnection *nc, void *closure)
+{
+	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_NOTICE, MOD_NATS_NAME " connection restored\n");
+}
+
 switch_status_t mod_nats_conn_start(void)
 {
 	switch_status_t status;
 	natsStatus ns;
 	natsOptions *opts = NULL;
 	switch_threadattr_t *thd_attr;
+	int i;
 
+	conn_stopping = 0;
 	ns = natsOptions_Create(&opts);
 	if (ns != NATS_OK) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, MOD_NATS_NAME " natsOptions_Create failed\n");
 		return SWITCH_STATUS_GENERR;
 	}
 
-	natsOptions_SetURL(opts, mod_nats_globals.urls);
-	natsOptions_SetReconnectWait(opts, 2000);
-	natsOptions_SetMaxReconnect(opts, -1);	/* reconnect forever */
-	natsOptions_SetRetryOnFailedConnect(opts, 1, NULL, NULL);	/* connect async, conn usable immediately */
-
-	if (!zstr(mod_nats_globals.credentials)) {
-		natsOptions_SetUserCredentialsFromFiles(opts, mod_nats_globals.credentials, NULL);
-	} else if (!zstr(mod_nats_globals.user)) {
-		natsOptions_SetUserInfo(opts, mod_nats_globals.user, switch_str_nil(mod_nats_globals.password));
+	/* check every option call: a silent failure here (bad credentials path,
+	 * malformed urls) would otherwise surface as an endless reconnect loop */
+	ns = natsOptions_SetURL(opts, mod_nats_globals.urls);
+	if (ns == NATS_OK) {
+		ns = natsOptions_SetReconnectWait(opts, 2000);
+	}
+	if (ns == NATS_OK) {
+		ns = natsOptions_SetMaxReconnect(opts, -1);	/* reconnect forever */
+	}
+	if (ns == NATS_OK) {
+		natsOptions_SetDisconnectedCB(opts, conn_disconnected_cb, NULL);
+		natsOptions_SetReconnectedCB(opts, conn_reconnected_cb, NULL);
+		ns = natsOptions_SetRetryOnFailedConnect(opts, 1, NULL, NULL);	/* connect async, conn usable immediately */
+	}
+	if (ns == NATS_OK && !zstr(mod_nats_globals.credentials)) {
+		ns = natsOptions_SetUserCredentialsFromFiles(opts, mod_nats_globals.credentials, NULL);
+		if (ns != NATS_OK) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+							  MOD_NATS_NAME " credentials file '%s' unusable: %s; module not loaded\n",
+							  mod_nats_globals.credentials, natsStatus_GetText(ns));
+			natsOptions_Destroy(opts);
+			return SWITCH_STATUS_GENERR;
+		}
+	} else if (ns == NATS_OK && !zstr(mod_nats_globals.user)) {
+		ns = natsOptions_SetUserInfo(opts, mod_nats_globals.user, switch_str_nil(mod_nats_globals.password));
+	}
+	if (ns != NATS_OK) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  MOD_NATS_NAME " connection options rejected: %s\n", natsStatus_GetText(ns));
+		natsOptions_Destroy(opts);
+		return SWITCH_STATUS_GENERR;
 	}
 
 	ns = natsConnection_Connect(&mod_nats_globals.nc, opts);
 	natsOptions_Destroy(opts);
 	if (ns != NATS_OK) {
 		const char *err = nats_GetLastError(NULL);
+		char safe_urls[MOD_NATS_URLS_MAX];
+		mod_nats_mask_urls(safe_urls, sizeof(safe_urls), mod_nats_globals.urls);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, MOD_NATS_NAME " connect to '%s' failed: %s (%s)\n",
-						  mod_nats_globals.urls, natsStatus_GetText(ns), switch_str_nil(err));
+						  safe_urls, natsStatus_GetText(ns), switch_str_nil(err));
 		return SWITCH_STATUS_GENERR;
 	}
 
@@ -416,10 +465,20 @@ switch_status_t mod_nats_conn_start(void)
 		mod_nats_conn_stop();
 		return status;
 	}
-	switch_threadattr_create(&thd_attr, mod_nats_globals.pool);
-	switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);
-	status = switch_thread_create(&mod_nats_globals.js_thread, thd_attr, js_publisher_thread, NULL, mod_nats_globals.pool);
-	if (status != SWITCH_STATUS_SUCCESS) {
+	/* js-workers >= 2 raises the JetStream ceiling (sync ack on each thread:
+	 * ~1/ack-RTT messages per second each) while keeping the real-failure
+	 * core-NATS fallback semantics of the synchronous publish */
+	mod_nats_globals.js_thread_count = 0;
+	for (i = 0; i < mod_nats_globals.js_workers; i++) {
+		switch_threadattr_create(&thd_attr, mod_nats_globals.pool);
+		switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);
+		if (switch_thread_create(&mod_nats_globals.js_threads[i], thd_attr, js_publisher_thread, NULL,
+								 mod_nats_globals.pool) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
+		mod_nats_globals.js_thread_count++;
+	}
+	if (mod_nats_globals.js_thread_count == 0) {
 		mod_nats_publishers_stop();
 		mod_nats_conn_stop();
 		return status;
@@ -435,7 +494,8 @@ switch_status_t mod_nats_conn_start(void)
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 					  MOD_NATS_NAME " connected: urls=%s prefix=%s node=%s listen=%s\n",
-					  mod_nats_globals.urls, mod_nats_globals.subject_prefix,
+					  mod_nats_mask_urls(NULL, 0, mod_nats_globals.urls),
+					  mod_nats_globals.subject_prefix,
 					  mod_nats_globals.node_uuid, mod_nats_subject_node());
 
 	return SWITCH_STATUS_SUCCESS;
@@ -455,7 +515,7 @@ void mod_nats_js_ensure(void)
 	}
 
 	switch_mutex_lock(mod_nats_globals.mutex);
-	if (mod_nats_globals.js || !mod_nats_globals.nc || binding) {
+	if (conn_stopping || mod_nats_globals.js || !mod_nats_globals.nc || binding) {
 		switch_mutex_unlock(mod_nats_globals.mutex);
 		return;
 	}
@@ -465,9 +525,10 @@ void mod_nats_js_ensure(void)
 	}
 	binding = 1;
 	nc = mod_nats_globals.nc;
-	switch_mutex_unlock(mod_nats_globals.mutex);
 
-	/* JetStream() can touch the socket; do not hold mod_nats mutex across it */
+	/* JetStream() only wraps the connection in a context object (no server
+	 * round trip), so holding the mutex across it is safe - and required:
+	 * conn_stop may destroy the connection on another thread (reload). */
 	jsOptions_Init(&opts);
 	opts.Wait = 1000;
 	ns = natsConnection_JetStream(&created, nc, &opts);
@@ -497,6 +558,7 @@ void mod_nats_js_ensure(void)
 void mod_nats_publishers_stop(void)
 {
 	switch_status_t join_status;
+	int i;
 
 	mod_nats_globals.pub_stop = SWITCH_TRUE;
 	if (mod_nats_globals.pub_queue) {
@@ -512,10 +574,13 @@ void mod_nats_publishers_stop(void)
 		switch_thread_join(&join_status, mod_nats_globals.pub_thread);
 		mod_nats_globals.pub_thread = NULL;
 	}
-	if (mod_nats_globals.js_thread) {
-		switch_thread_join(&join_status, mod_nats_globals.js_thread);
-		mod_nats_globals.js_thread = NULL;
+	for (i = 0; i < mod_nats_globals.js_thread_count; i++) {
+		if (mod_nats_globals.js_threads[i]) {
+			switch_thread_join(&join_status, mod_nats_globals.js_threads[i]);
+			mod_nats_globals.js_threads[i] = NULL;
+		}
 	}
+	mod_nats_globals.js_thread_count = 0;
 	if (mod_nats_globals.reply_thread) {
 		switch_thread_join(&join_status, mod_nats_globals.reply_thread);
 		mod_nats_globals.reply_thread = NULL;
@@ -525,23 +590,34 @@ void mod_nats_publishers_stop(void)
 void mod_nats_conn_stop(void)
 {
 	jsCtx *js = NULL;
+	natsSubscription *sub = NULL;
+	natsConnection *nc = NULL;
 
-	/* jsCtx holds the connection: drop it first, and only after the publisher has been joined */
+	/* Detach the shared objects under the mutex first: every reader in this
+	 * file (conn_is_up, publish_one, conn_state_name, js_ensure, status)
+	 * dereferences nc/sub_node only while holding it, so once the globals
+	 * read NULL no reader can reach the objects being destroyed. The
+	 * destroys themselves run unlocked - they may block on cnats internals
+	 * and must not stall a status poll. */
 	switch_mutex_lock(mod_nats_globals.mutex);
+	conn_stopping = 1;
 	js = mod_nats_globals.js;
 	mod_nats_globals.js = NULL;
+	sub = mod_nats_globals.sub_node;
+	mod_nats_globals.sub_node = NULL;
+	nc = mod_nats_globals.nc;
+	mod_nats_globals.nc = NULL;
 	mod_nats_globals.conn_state = MN_CONN_DOWN;
 	switch_mutex_unlock(mod_nats_globals.mutex);
+
+	/* jsCtx holds the connection: drop it first */
 	if (js) {
 		jsCtx_Destroy(js);
 	}
-
-	if (mod_nats_globals.sub_node) {
-		natsSubscription_Destroy(mod_nats_globals.sub_node);
-		mod_nats_globals.sub_node = NULL;
+	if (sub) {
+		natsSubscription_Destroy(sub);
 	}
-	if (mod_nats_globals.nc) {
-		natsConnection_Destroy(mod_nats_globals.nc);
-		mod_nats_globals.nc = NULL;
+	if (nc) {
+		natsConnection_Destroy(nc);
 	}
 }

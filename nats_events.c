@@ -452,6 +452,14 @@ static void handle_native_event(switch_event_t *event)
 		for (hp = event->headers; hp; hp = hp->next) {
 			cJSON_AddStringToObject(ev, hp->name, hp->value);
 		}
+		/* subclass and body live outside the header list; without them CUSTOM
+		 * events are unidentifiable and BACKGROUND_JOB loses its payload */
+		if (!zstr(event->subclass_name)) {
+			cJSON_AddStringToObject(ev, "subclass_name", event->subclass_name);
+		}
+		if (!zstr(event->body)) {
+			cJSON_AddStringToObject(ev, "body", event->body);
+		}
 		cJSON_AddItemToObject(params, "event", ev);
 	}
 
@@ -632,7 +640,12 @@ static void event_handler(switch_event_t *event)
 			switch_event_create(&mark, SWITCH_EVENT_CHANNEL_DESTROY) == SWITCH_STATUS_SUCCESS) {
 			switch_event_add_header_string(mark, SWITCH_STACK_BOTTOM, "Unique-ID", uuid);
 			if (switch_queue_trypush(mod_nats_globals.event_queue, mark) != SWITCH_STATUS_SUCCESS) {
+				/* a lost marker means a possibly-leaked binding: the loss
+				 * must be visible in nats status */
 				switch_event_destroy(&mark);
+				switch_mutex_lock(mod_nats_globals.mutex);
+				mod_nats_globals.msgs_dropped++;
+				switch_mutex_unlock(mod_nats_globals.mutex);
 			}
 		}
 		return;

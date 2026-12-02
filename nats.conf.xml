@@ -18,9 +18,15 @@
          A failed ack falls back to core NATS (see nats status fallbacks). -->
     <param name="js-cdr" value="false"/>
     <param name="js-metrics" value="false"/>
+    <!-- JetStream publisher threads (1-8, default 1). Each waits on its own
+         synchronous ack, so sustained CDR throughput is about js-workers /
+         ack-RTT; raise it when CDR rate approaches 1/ack-RTT. -->
+    <param name="js-workers" value="1"/>
     <!-- broadcast = public subject only; mailbox = owner and observers after Accept;
          both = public plus mailboxes (default, same delivery as v0.2) -->
     <param name="event-routing" value="both"/>
+    <!-- route XNode.* aliases (default on) -->
+    <param name="compat-xcc" value="true"/>
     <!-- forward all native FS events (off by default; careful on high-CPS nodes) -->
     <param name="publish-native-events" value="false"/>
     <!-- hang up unaccepted inbound calls after N seconds; 0 disables -->
@@ -31,12 +37,13 @@
          than your longest Dial timeout. -->
     <param name="owner-lease-ttl" value="0"/>
     <!-- idempotency result cache cap (FIFO eviction). A repeated
-         (uuid, ctrl_uuid, idempotency_key) whose last execution was 2xx
-         replays the stored result. 0 disables. -->
+         (uuid, ctrl_uuid, method, idempotency_key) whose last execution was
+         2xx replays the stored result; a concurrent duplicate returns 409.
+         0 disables. -->
     <param name="idempotency-cache-size" value="1024"/>
-    <!-- fs.native.api and fs.native.jsapi; keep false unless the bus is trusted -->
     <!-- fs.native.api and fs.native.jsapi; keep false unless the bus is trusted.
-         NativeApp stays available to owners but always refuses system/bg_system. -->
+         NativeApp stays available to owners but refuses shell/interpreter
+         apps (system, bg_system, expand, lua, ...). -->
     <param name="allow-native-api" value="false"/>
     <!-- Event.Metrics period in seconds; 0 disables. Subject is {prefix}metrics -->
     <param name="metrics-interval" value="0"/>

@@ -145,6 +145,8 @@ async def main():
         cl = caps.get("capabilities", [])
         check("fs.node.hello -> 200 with capabilities", out.get("result", {}).get("code") == 200 and "fs.channel.answer" in cl and "XNode.Answer" in cl,
               f"count={len(cl)} compat={caps.get('compat_xcc')}")
+        check("proto_version == 2.6.0", caps.get("proto_version") == "2.6.0",
+              f"proto={caps.get('proto_version')}")
 
     out = await cli.req("fs.node.status", {})
     check("canonical fs.node.status -> 200", out is not None and out.get("result", {}).get("code") == 200,
@@ -163,6 +165,15 @@ async def main():
     except Exception as e:
         check("X-Request-Id header echoed", False, f"ex={e}")
 
+    # v2.6.0: numeric rpc ids beyond 2^31 must echo exactly (long long path)
+    try:
+        reply = await nc.request(NODE_SUBJECT, json.dumps(
+            {"jsonrpc": "2.0", "id": 9876543210123, "method": "fs.node.hello", "params": {}}).encode(), timeout=5)
+        out = json.loads(reply.data.decode())
+        check("numeric rpc id echoed exactly (>2^31)", out.get("id") == 9876543210123, f"id={out.get('id')!r}")
+    except Exception as e:
+        check("numeric rpc id echoed exactly (>2^31)", False, f"ex={e}")
+
     print("== basic node methods ==")
     out = await cli.req_code("XNode.JStatus", {}, 200, "XNode.JStatus -> 200")
     if out:
@@ -175,6 +186,12 @@ async def main():
         check("NativeAPI status data", "session" in str(out.get("result", {}).get("data", "")), "")
 
     out = await cli.req_code("XNode.NativeJSAPI", {"cmd": "status"}, 200, "XNode.NativeJSAPI(status) -> 200")
+
+    # v2.6.0: nats status exposes the JetStream worker count
+    out = await cli.req("XNode.NativeAPI", {"cmd": "nats status"})
+    if out:
+        data = str(out.get("result", {}).get("data", ""))
+        check("nats status exposes js workers line", "workers=" in data, data[:160].replace("\n", " | "))
 
     print("== channel A lifecycle ==")
     ua = await originate_parked(cli, "A")
@@ -204,6 +221,14 @@ async def main():
                        "XNode.SetVar(forbidden var) -> 400")
     await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "system", "args": "true"}, 403,
                        "XNode.NativeApp(system) -> 403 (shell apps refused)")
+    # v2.6.0: interpreter apps refused too (expand runs an API string, lua is code exec)
+    await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "expand", "args": "status"}, 403,
+                       "XNode.NativeApp(expand) -> 403 (interpreter apps refused)")
+    # v2.6.0: app::args injection through media paths refused
+    await cli.req_code("XNode.Play", {"uuid": ua, "media": {"file": "system::id"}}, 400,
+                       "XNode.Play(app::args) -> 400 (injection refused)")
+    await cli.req_code("XNode.Broadcast", {"uuid": ua, "file": "lua::x", "option": "ALEG"}, 400,
+                       "XNode.Broadcast(app::args) -> 400 (injection refused)")
 
     # force state transitions via the escape hatch
     await cli.req_code("XNode.NativeApp", {"uuid": ua, "cmd": "ring_ready"}, 200,
@@ -216,6 +241,10 @@ async def main():
     await cli.req_code("XNode.Answer", {"uuid": ua}, 200, "XNode.Answer(A) -> 200")
     check("Event ANSWERED(A)", await wait_for(lambda: find_event("Event.Channel", uuid=ua, state="ANSWERED")), "")
 
+    # v2.6.0: Play/Broadcast queue the app for real (SMF_ECHO_ALEG, same as
+    # uuid_broadcast); Stop sets CF_BREAK (uuid_break semantics). The genuine
+    # execution proof is the DTMF test below: its `read` app must actually
+    # run on the peer for SWITCH_EVENT_DTMF to fire on dequeue.
     tone = "tone_stream://%(2000,0,440,480)"
     await cli.req_code("XNode.Play", {"uuid": ua, "media": {"type": "FILE", "file": tone}}, 200,
                        "XNode.Play(A,tone) -> 200")
@@ -326,6 +355,23 @@ async def main():
           and out7["result"].get("idempotent_replay") is None,
           f"code={out7.get('result', {}).get('code') if out7 else None}")
     await cli.req_code("fs.node.status", {"idempotency_key": "x" * 200}, 400, "overlong key -> 400")
+    # v2.6.0: concurrent duplicates with one key - the in-flight reservation
+    # must keep exactly one execution; the losers get 409 or a cached replay
+    async def keyed(i):
+        env = {"jsonrpc": "2.0", "id": f"conc-{i}", "method": "fs.node.status",
+               "params": {"ctrl_uuid": CTRL, "idempotency_key": "conc-1"}}
+        r = await nc.request(NODE_SUBJECT, json.dumps(env).encode(), timeout=5)
+        return json.loads(r.data.decode())
+    try:
+        outs = await asyncio.gather(*[keyed(i) for i in range(3)])
+        codes = [o.get("result", {}).get("code") for o in outs]
+        replays = [bool(o.get("result", {}).get("idempotent_replay")) for o in outs]
+        fresh = sum(1 for c, r in zip(codes, replays) if c == 200 and not r)
+        check("concurrent same key: exactly one execution",
+              fresh == 1 and all(c in (200, 409) for c in codes),
+              f"codes={codes} replays={replays}")
+    except Exception as e:
+        check("concurrent same key: exactly one execution", False, f"ex={e}")
     # dial retry: the cached 202 carries the original job_uuid
     ue = str(uuidlib.uuid4())
     dparams = {"idempotency_key": "dial-1",
@@ -410,6 +456,20 @@ async def main():
                            "XNode.UnBridge2(F,H) -> 200")
         await cli.req_code("fs.channel.getstate", {"uuid": ug}, 200,
                            "G still controllable after UnBridge2 -> 200")
+        # v2.6.0: b_uuid must belong to this controller - a foreign-owned
+        # peer is 419, same as bridge/threeway. Touch F first: the originate
+        # below may eat most of its lease (ttl=4 in the test config).
+        await cli.req_code("XNode.Touch", {"uuid": uf}, 200, "XNode.Touch(F, renew) -> 200")
+        ux = await originate_parked(cli, "X")
+        if ux:
+            await cli.req_code("XNode.Accept", {"uuid": ux, "ctrl_uuid": "other-ctrl"}, 200,
+                               "XNode.Accept(X,other-ctrl) -> 200")
+            await cli.req_code("XNode.UnBridge2", {"uuid": uf, "b_uuid": ux, "dest": DEST_EXT}, 419,
+                               "XNode.UnBridge2(foreign b_uuid) -> 419")
+            out = await cli.req("XNode.Hangup", {"uuid": ux, "ctrl_uuid": "other-ctrl"})
+            check("XNode.Hangup(X,other-ctrl) [ok if 200/400/404]",
+                  out is not None and out.get("result", {}).get("code") in (200, 400, 404),
+                  f"code={out.get('result', {}).get('code') if out else None}")
         # hold last: on loopback the core never drives callstate to HELD, so
         # UNHOLD's guard refuses and CF_HOLD/CF_SUSPEND stay set - keep that
         # residue away from the media operations above

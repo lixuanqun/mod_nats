@@ -79,7 +79,12 @@ const char *mod_nats_subject_cdr(void)
 	if (mod_nats_globals.mutex) {
 		switch_mutex_unlock(mod_nats_globals.mutex);
 	}
-	return mod_nats_subject_event("cdr");
+	/* compose into this function's own buffer. Returning another helper's
+	 * TLS buffer would make mod_nats_subject_is_persistent() overwrite the
+	 * very subject it is classifying (and compare it against itself) - every
+	 * subject_event() publish would silently re-route to the CDR subject. */
+	snprintf(buf, sizeof(buf), "%sevent.cdr", mod_nats_globals.subject_prefix);
+	return buf;
 }
 
 static cJSON *build_result(int code, const char *message)
@@ -118,7 +123,11 @@ void mod_nats_proto_idem_init(void)
 	if (switch_core_hash_init(&mod_nats_globals.idem_hash) != SWITCH_STATUS_SUCCESS) {
 		return;
 	}
-	if (switch_queue_create(&mod_nats_globals.idem_fifo, 65536, mod_nats_globals.pool) != SWITCH_STATUS_SUCCESS) {
+	/* the FIFO tracks insertion order for eviction; its capacity must follow
+	 * the configured cache size, otherwise entries pushed past a too-small
+	 * FIFO never appear in it and can never be evicted */
+	if (switch_queue_create(&mod_nats_globals.idem_fifo, (unsigned int) mod_nats_globals.idem_cache_size,
+							mod_nats_globals.pool) != SWITCH_STATUS_SUCCESS) {
 		mod_nats_globals.idem_fifo = NULL;
 	}
 }
@@ -151,12 +160,67 @@ cJSON *mod_nats_proto_idem_lookup(const char *key)
 	e = (mod_nats_idem_entry_t *) switch_core_hash_find(mod_nats_globals.idem_hash, key);
 	if (e && e->json) {
 		parsed = cJSON_Parse(e->json);
-	}
-	if (e) {
 		mod_nats_globals.idem_hits++;
 	}
 	switch_mutex_unlock(mod_nats_globals.mutex);
 	return parsed;
+}
+
+/* Reserve a key before executing: TRUE when this caller won the race and may
+ * execute, FALSE when the same key is already executing on another worker.
+ * The reserved entry carries json == NULL until idem_store fills it in. */
+switch_bool_t mod_nats_proto_idem_try_reserve(const char *key)
+{
+	mod_nats_idem_entry_t *e;
+	char *fifo_key;
+
+	if (!mod_nats_globals.idem_hash || !mod_nats_globals.idem_fifo || zstr(key)) {
+		return SWITCH_TRUE;		/* feature off: nothing to reserve */
+	}
+	switch_mutex_lock(mod_nats_globals.mutex);
+	if (switch_core_hash_find(mod_nats_globals.idem_hash, key)) {
+		switch_mutex_unlock(mod_nats_globals.mutex);
+		return SWITCH_FALSE;	/* stored or reserved elsewhere: no re-execution */
+	}
+	e = (mod_nats_idem_entry_t *) calloc(1, sizeof(*e));
+	if (!e) {
+		switch_mutex_unlock(mod_nats_globals.mutex);
+		return SWITCH_TRUE;		/* OOM: prefer executing over wedging the method */
+	}
+	if (switch_core_hash_insert_destructor(mod_nats_globals.idem_hash, key, e, idem_entry_free) != SWITCH_STATUS_SUCCESS) {
+		idem_entry_free(e);
+		switch_mutex_unlock(mod_nats_globals.mutex);
+		return SWITCH_TRUE;
+	}
+	if ((fifo_key = strdup(key)) == NULL) {
+		switch_core_hash_delete(mod_nats_globals.idem_hash, key);	/* destructor frees e */
+		switch_mutex_unlock(mod_nats_globals.mutex);
+		return SWITCH_TRUE;
+	}
+	if (switch_queue_trypush(mod_nats_globals.idem_fifo, fifo_key) != SWITCH_STATUS_SUCCESS) {
+		free(fifo_key);
+		switch_core_hash_delete(mod_nats_globals.idem_hash, key);	/* destructor frees e */
+	}
+	switch_mutex_unlock(mod_nats_globals.mutex);
+	return SWITCH_TRUE;
+}
+
+/* Drop a reserved-but-failed key so a retry re-executes. Stored entries are
+ * never touched: first store wins, and FIFO entries of dropped keys pop to a
+ * harmless no-op delete. */
+void mod_nats_proto_idem_release(const char *key)
+{
+	mod_nats_idem_entry_t *e;
+
+	if (!mod_nats_globals.idem_hash || zstr(key)) {
+		return;
+	}
+	switch_mutex_lock(mod_nats_globals.mutex);
+	e = (mod_nats_idem_entry_t *) switch_core_hash_find(mod_nats_globals.idem_hash, key);
+	if (e && !e->json) {
+		switch_core_hash_delete(mod_nats_globals.idem_hash, key);
+	}
+	switch_mutex_unlock(mod_nats_globals.mutex);
 }
 
 void mod_nats_proto_idem_store(const char *key, const char *json)
@@ -168,9 +232,23 @@ void mod_nats_proto_idem_store(const char *key, const char *json)
 		return;
 	}
 	switch_mutex_lock(mod_nats_globals.mutex);
-	if (switch_core_hash_find(mod_nats_globals.idem_hash, key)) {
+	e = (mod_nats_idem_entry_t *) switch_core_hash_find(mod_nats_globals.idem_hash, key);
+	if (e) {
+		if (e->json) {
+			/* first store wins */
+			switch_mutex_unlock(mod_nats_globals.mutex);
+			return;
+		}
+		/* fill a reserved (in-flight) slot in place; the FIFO entry from the
+		 * reserve call stays valid */
+		e->json = strdup(json);
+		if (e->json) {
+			mod_nats_globals.idem_stores++;
+		} else {
+			switch_core_hash_delete(mod_nats_globals.idem_hash, key);	/* destructor frees e */
+		}
 		switch_mutex_unlock(mod_nats_globals.mutex);
-		return;						/* first store wins */
+		return;
 	}
 	e = (mod_nats_idem_entry_t *) calloc(1, sizeof(*e));
 	if (!e) {
@@ -200,6 +278,9 @@ void mod_nats_proto_idem_store(const char *key, const char *json)
 	if ((fifo_key = strdup(key)) != NULL) {
 		if (switch_queue_trypush(mod_nats_globals.idem_fifo, fifo_key) != SWITCH_STATUS_SUCCESS) {
 			free(fifo_key);
+			/* an entry outside the FIFO can never be evicted - roll the
+			 * insertion back instead of leaking an unbounded hash slot */
+			switch_core_hash_delete(mod_nats_globals.idem_hash, key);
 		}
 	}
 	mod_nats_globals.idem_stores++;
@@ -276,6 +357,7 @@ void mod_nats_proto_handle_request(mod_nats_req_t *req)
 	char idem_key[512] = "";
 	int rpc_id_is_number = 0;
 	int replied = 0;
+	int idem_reserved = 0;
 	switch_status_t st;
 	int code = 200;
 	const char *msg = "OK";
@@ -305,10 +387,15 @@ void mod_nats_proto_handle_request(mod_nats_req_t *req)
 		switch_copy_string(rpc_id, id->valuestring, sizeof(rpc_id));
 	} else if (id && cJSON_IsNumber(id)) {
 		rpc_id_is_number = 1;
-		if (id->valuedouble == (double) id->valueint) {
-			snprintf(rpc_id, sizeof(rpc_id), "%d", id->valueint);
+		/* integral ids up to 2^53 print exactly via long long; cJSON's
+		 * valueint is a clamped 32-bit int and would misroute larger ids
+		 * into the %g path. Otherwise print with 17 significant digits so
+		 * atof() in the reply recovers the exact double the client sent. */
+		if (id->valuedouble < 9007199254740992.0 && id->valuedouble > -9007199254740992.0 &&
+			id->valuedouble == (double) (long long) id->valuedouble) {
+			snprintf(rpc_id, sizeof(rpc_id), "%lld", (long long) id->valuedouble);
 		} else {
-			snprintf(rpc_id, sizeof(rpc_id), "%g", id->valuedouble);
+			snprintf(rpc_id, sizeof(rpc_id), "%1.17g", id->valuedouble);
 		}
 	}
 	/* no id => notification: execute but never reply */
@@ -340,12 +427,25 @@ void mod_nats_proto_handle_request(mod_nats_req_t *req)
 					code = 400;
 					msg = "idempotency key too long";
 					goto finish;
-				} else {
+				} else if (cJSON_IsString(method) && !zstr(method->valuestring)) {
 					cJSON *juuid = cJSON_GetObjectItem(params, "uuid");
 					const char *scope = (juuid && cJSON_IsString(juuid) && !zstr(juuid->valuestring)) ? juuid->valuestring : "*";
+					const char *mname = method->valuestring;
 					cJSON *cached;
-
-					snprintf(idem_key, sizeof(idem_key), "%s\x1f%s\x1f%s", scope, ctx.ctrl_uuid, jkey->valuestring);
+					/* length-prefix every part so "\x1f" inside a client
+					 * string cannot forge a different scope, and include the
+					 * method so one key cannot replay another method's 2xx */
+					int klen = snprintf(idem_key, sizeof(idem_key),
+										"%zu:%s\x1f%zu:%s\x1f%zu:%s\x1f%zu:%s",
+										strlen(scope), scope,
+										strlen(ctx.ctrl_uuid), ctx.ctrl_uuid,
+										strlen(mname), mname,
+										strlen(jkey->valuestring), jkey->valuestring);
+					if (klen < 0 || (size_t) klen >= sizeof(idem_key)) {
+						code = 400;
+						msg = "idempotency key too long";
+						goto finish;
+					}
 					if ((cached = mod_nats_proto_idem_lookup(idem_key)) != NULL) {
 						cJSON_AddBoolToObject(cached, "idempotent_replay", SWITCH_TRUE);
 						if (!zstr(rpc_id)) {
@@ -357,6 +457,14 @@ void mod_nats_proto_handle_request(mod_nats_req_t *req)
 						replied = 1;
 						goto finish;
 					}
+					/* concurrent duplicate with the same key: refuse instead
+					 * of double-executing (two Dial jobs with one uuid) */
+					if (!mod_nats_proto_idem_try_reserve(idem_key)) {
+						code = 409;
+						msg = "duplicate request in flight";
+						goto finish;
+					}
+					idem_reserved = 1;
 				}
 			}
 		}
@@ -437,6 +545,10 @@ void mod_nats_proto_handle_request(mod_nats_req_t *req)
 		if (idem_key[0]) {
 			if (stored) {
 				mod_nats_proto_idem_store(idem_key, stored);
+			} else if (idem_reserved) {
+				/* execution failed (or refused before it ran): release the
+				 * reservation so a retry re-executes instead of 409 forever */
+				mod_nats_proto_idem_release(idem_key);
 			}
 			switch_safe_free(stored);
 		}

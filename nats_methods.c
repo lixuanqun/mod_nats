@@ -494,7 +494,9 @@ static switch_status_t add_observer(const char *uuid, const char *ctrl_uuid)
 	}
 	it = (mod_nats_obs_t *) calloc(1, sizeof(*it));
 	if (!it) {
-		if (zstr(chan->ctrl_uuid) && !chan->observers) {
+		/* dropping the entry would also cancel a pending accept-timeout;
+		 * an empty binding is harmless, keep it */
+		if (zstr(chan->ctrl_uuid) && !chan->observers && !chan->accept_task_id) {
 			switch_core_hash_delete(mod_nats_globals.chan_hash, uuid);
 		}
 		switch_mutex_unlock(mod_nats_globals.chan_mutex);
@@ -519,7 +521,10 @@ static switch_status_t remove_observer(const char *uuid, const char *ctrl_uuid)
 	chan = (mod_nats_chan_t *) switch_core_hash_find(mod_nats_globals.chan_hash, uuid);
 	if (chan) {
 		obs_unlink(chan, ctrl_uuid);
-		if (zstr(chan->ctrl_uuid) && !chan->observers) {
+		/* keep an empty binding that still holds an armed accept-timeout:
+		 * the hash destructor would cancel the task and an unclaimed
+		 * inbound call would ring forever (accept-timeout > 0) */
+		if (zstr(chan->ctrl_uuid) && !chan->observers && !chan->accept_task_id) {
 			switch_core_hash_delete(mod_nats_globals.chan_hash, uuid);
 		}
 	}
@@ -591,7 +596,7 @@ static switch_core_session_t *session_from_params(cJSON *params, char *uuid_out,
 /* Prove the channel exists, then drop the read lock before calling back into
  * IVR. broadcast and uuid_bridge locate the session themselves; a second
  * rdlock on a non-recursive session lock deadlocks the worker. */
-static switch_status_t broadcast_unlocked(cJSON *params, const char *path)
+static switch_status_t broadcast_unlocked(cJSON *params, const char *path, switch_media_flag_t flags)
 {
 	switch_core_session_t *session;
 	char uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
@@ -603,7 +608,38 @@ static switch_status_t broadcast_unlocked(cJSON *params, const char *path)
 		return SWITCH_STATUS_NOTFOUND;
 	}
 	switch_core_session_rwunlock(session);
-	return switch_ivr_broadcast(uuid, path, SMF_NONE);
+	/* SMF_ECHO_ALEG is what makes switch_ivr_broadcast actually queue the
+	 * app on this leg; SMF_NONE would parse the path and silently do nothing
+	 * while still reporting SUCCESS. */
+	return switch_ivr_broadcast(uuid, path, flags);
+}
+
+/* switch_ivr_broadcast treats the first "::" as app::args, turning a file
+ * argument into an arbitrary application execution. Playback must stay a
+ * file path; app execution has its own owner-gated fs.native.app method. */
+static switch_bool_t media_path_forbidden(const char *file)
+{
+	return file && strstr(file, "::") ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* Applications that reach outside the call: shell execution or interpreters
+ * that run arbitrary code with FS privileges (mod_dptools' expand executes an
+ * API string; the others are scripting apps). Shell access belongs to the
+ * allow-native-api gated fs.native.api path instead. */
+static switch_bool_t app_forbidden(const char *cmd)
+{
+	static const char *const denied[] = {
+		"system", "bg_system", "expand", "lua", "luarun", "jsrun",
+		"perl", "python", "python3", "java", NULL
+	};
+	int i;
+
+	for (i = 0; denied[i]; i++) {
+		if (!strcasecmp(cmd, denied[i])) {
+			return SWITCH_TRUE;
+		}
+	}
+	return SWITCH_FALSE;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -712,18 +748,29 @@ static switch_status_t mn_play(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *ex
 	if (zstr(file)) {
 		return SWITCH_STATUS_FALSE;
 	}
-	return broadcast_unlocked(params, file);
+	if (media_path_forbidden(file)) {
+		return SWITCH_STATUS_FALSE;
+	}
+	return broadcast_unlocked(params, file, SMF_ECHO_ALEG);
 }
 
 static switch_status_t mn_stop(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
 {
+	switch_core_session_t *session;
 	switch_status_t own;
 
 	if ((own = require_owner(ctx, params, extra)) != SWITCH_STATUS_SUCCESS) {
 		return own;
 	}
-	/* "break" is the dialplan token that cancels running playback */
-	return broadcast_unlocked(params, "break");
+	/* uuid_break semantics: CF_BREAK makes the playback/broadcast application
+	 * on the session abort. Broadcasting the literal "break" would only queue
+	 * a playback of a file named break, so stop goes through the flag. */
+	if (!(session = session_from_params(params, NULL, 0))) {
+		return SWITCH_STATUS_NOTFOUND;
+	}
+	switch_channel_set_flag(switch_core_session_get_channel(session), CF_BREAK);
+	switch_core_session_rwunlock(session);
+	return SWITCH_STATUS_SUCCESS;
 }
 
 static switch_status_t mn_broadcast(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
@@ -738,7 +785,10 @@ static switch_status_t mn_broadcast(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 	if (zstr(file)) {
 		return SWITCH_STATUS_FALSE;
 	}
-	return broadcast_unlocked(params, file);
+	if (media_path_forbidden(file)) {
+		return SWITCH_STATUS_FALSE;
+	}
+	return broadcast_unlocked(params, file, SMF_ECHO_ALEG);
 }
 
 static switch_status_t bridge_two(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
@@ -933,9 +983,10 @@ static switch_status_t mn_nativeapp(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 	}
 	cmd = jcmd->valuestring;
 	args = (jargs && cJSON_IsString(jargs)) ? jargs->valuestring : "";
-	/* shell-exec applications are refused regardless of the ownership gate;
-	 * fs.native.api (allow-native-api) is the intended escape hatch */
-	if (!strcasecmp(cmd, "system") || !strcasecmp(cmd, "bg_system")) {
+	/* shell-exec and interpreter applications are refused regardless of the
+	 * ownership gate; fs.native.api (allow-native-api) is the intended escape
+	 * hatch for anything that would execute code outside this call */
+	if (app_forbidden(cmd)) {
 		if (extra) {
 			cJSON_AddNumberToObject(extra, "code", 403);
 			cJSON_AddStringToObject(extra, "message", "application not allowed over the bus");
@@ -952,7 +1003,7 @@ static switch_status_t mn_nativeapp(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 	UNPROTECT_INTERFACE(app_interface);
 	snprintf(spec, sizeof(spec), "%s::%s", cmd, switch_str_nil(args));
 	/* Queued onto the session thread. The worker does not run the application. */
-	return broadcast_unlocked(params, spec);
+	return broadcast_unlocked(params, spec, SMF_ECHO_ALEG);
 }
 
 static switch_status_t mn_nativeapi(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
@@ -1765,7 +1816,10 @@ static switch_status_t mn_hold(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *ex
 		return switch_ivr_unhold_uuid(juuid->valuestring) == SWITCH_STATUS_SUCCESS
 				   ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
 	}
-	return switch_ivr_hold_uuid(juuid->valuestring, NULL, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS
+	/* silent hold (moh=FALSE): switch_ivr_hold_uuid with MOH would broadcast
+	 * looping MOH into the peer's session, interrupting whatever app it runs
+	 * (park, collect, ...). Same semantics as threeway's hold-aside. */
+	return switch_ivr_hold_uuid(juuid->valuestring, NULL, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS
 			   ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
 }
 
@@ -1864,6 +1918,11 @@ static switch_status_t mn_unbridge2(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 	}
 	if (!buuid || !dest) {
 		return SWITCH_STATUS_FALSE;
+	}
+	/* the peer is mutated (park_after_bridge) and transferred below, so it
+	 * must belong to this controller just like in bridge/threeway */
+	if ((own = require_owner_uuid(ctx, extra, buuid)) != SWITCH_STATUS_SUCCESS) {
+		return own;
 	}
 	if (!(session = session_from_params(params, NULL, 0))) {
 		return SWITCH_STATUS_NOTFOUND;
