@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- "far" FreeSWITCH of the call-center demo lab: it plays the remote PBX /
+     the remote phones. It is NOT the system under test - it gives the node
+     under test a real SIP far end that answers re-INVITEs (hold/unhold).
+
+     The demo's ESL client connects here only to simulate what a remote PBX
+     does: place calls to the node ("far calls in") and send DTMF. -->
+<document type="freeswitch/xml">
+  <X-PRE-PROCESS cmd="set" data="domain=modnats.far"/>
+  <X-PRE-PROCESS cmd="set" data="global_codec_prefs=PCMU,PCMA"/>
+  <X-PRE-PROCESS cmd="set" data="outbound_codec_prefs=PCMU,PCMA"/>
+
+  <section name="configuration" description="Various Configuration">
+    <!-- ACLs: loopback plus the docker networks. The demo/benchmark connect
+         from the host through the published ESL port, which FreeSWITCH sees
+         as the bridge gateway address. -->
+    <configuration name="acl.conf" description="Network Lists">
+      <network-lists>
+        <list name="lab" default="deny">
+          <node type="allow" cidr="127.0.0.0/8"/>
+          <node type="allow" cidr="10.0.0.0/8"/>
+          <node type="allow" cidr="172.16.0.0/12"/>
+          <node type="allow" cidr="192.168.0.0/16"/>
+        </list>
+      </network-lists>
+    </configuration>
+
+    <configuration name="switch.conf" description="Core Configuration">
+      <settings>
+        <param name="max-sessions" value="2000"/>
+        <param name="sessions-per-second" value="1000"/>
+        <param name="core-db-dir" value="/tmp/fsdb/core"/>
+        <param name="loglevel" value="warning"/>
+      </settings>
+    </configuration>
+
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+        <load module="mod_commands"/>
+        <load module="mod_dptools"/>
+        <load module="mod_dialplan_xml"/>
+        <load module="mod_sofia"/>
+        <load module="mod_event_socket"/>
+        <load module="mod_native_file"/>
+        <load module="mod_sndfile"/>
+      </modules>
+    </configuration>
+
+    <configuration name="console.conf" description="Console Logger">
+      <settings>
+        <param name="loglevel" value="warning"/>
+      </settings>
+    </configuration>
+
+    <configuration name="event_socket.conf" description="Socket Client">
+      <settings>
+        <param name="nat-map" value="false"/>
+        <param name="listen-ip" value="0.0.0.0"/>
+        <param name="listen-port" value="8021"/>
+        <param name="password" value="ClueCon"/>
+        <param name="apply-inbound-acl" value="lab"/>
+      </settings>
+    </configuration>
+
+    <configuration name="sofia.conf" description="sofia Endpoint">
+      <global_settings>
+        <param name="log-level" value="0"/>
+        <param name="auto-restart" value="true"/>
+      </global_settings>
+      <profiles>
+        <profile name="far">
+          <settings>
+            <param name="sip-ip" value="$${local_ip_v4}"/>
+            <param name="sip-port" value="5080"/>
+            <param name="rtp-ip" value="$${local_ip_v4}"/>
+            <param name="context" value="far"/>
+            <param name="dialplan" value="XML"/>
+            <param name="inbound-codec-prefs" value="$${global_codec_prefs}"/>
+            <param name="outbound-codec-prefs" value="$${outbound_codec_prefs}"/>
+            <param name="apply-inbound-acl" value="lab"/>
+            <param name="auth-calls" value="false"/>
+            <param name="disable-register" value="true"/>
+            <param name="inbound-late-negotiation" value="true"/>
+            <param name="rtp-timeout-sec" value="300"/>
+            <param name="sip-trace" value="false"/>
+            <param name="manage-presence" value="false"/>
+          </settings>
+        </profile>
+      </profiles>
+    </configuration>
+  </section>
+
+  <section name="dialplan" description="Regex/XML Dialplan">
+    <context name="far">
+      <!-- remote phones: answer, then play their signature tone forever -->
+      <extension name="far_phone">
+        <condition field="destination_number" expression="^(10\d\d)$">
+          <action application="answer"/>
+          <action application="endless_playback" data="/sounds/tone_$1.wav"/>
+        </condition>
+      </extension>
+
+      <!-- 5000: rings and never answers - a long-running originate target
+           (used to exercise in-flight work across module reload) -->
+      <extension name="ring_only">
+        <condition field="destination_number" expression="^5000$">
+          <action application="ring_ready"/>
+          <action application="sleep" data="60000"/>
+        </condition>
+      </extension>
+
+      <!-- 4999: always busy, for the failed-dial path -->
+      <extension name="busy">
+        <condition field="destination_number" expression="^4999$">
+          <action application="hangup" data="USER_BUSY"/>
+        </condition>
+      </extension>
+
+      <extension name="unroutable">
+        <condition field="${misses_regexp}" expression="^$">
+          <action application="hangup" data="NO_ROUTE_DESTINATION"/>
+        </condition>
+      </extension>
+    </context>
+  </section>
+</document>

@@ -1,0 +1,34 @@
+[
+  {
+    "Mode": "ESL · bgapi originate→kill",
+    "Concurrency": 8,
+    "Duration": 15000000000,
+    "Total": 3153,
+    "OK": 3145,
+    "Failed": 8,
+    "RPS": 209.66666666666666,
+    "P50": 24.322,
+    "P90": 26.567500000000003,
+    "P95": 27.5581,
+    "P99": 30.569,
+    "Max": 48.0364,
+    "Errors": {
+      "no CHANNEL_ANSWER within 20s": 8
+    }
+  },
+  {
+    "Mode": "mod_nats · Dial→Result→Hangup",
+    "Concurrency": 8,
+    "Duration": 15000000000,
+    "Total": 4103,
+    "OK": 4103,
+    "Failed": 0,
+    "RPS": 273.53333333333336,
+    "P50": 30.1073,
+    "P90": 44.1965,
+    "P95": 45.2594,
+    "P99": 47.2142,
+    "Max": 53.964600000000004,
+    "Errors": {}
+  }
+]
