@@ -28,7 +28,8 @@ jobs:
           # the CI base image carries SignalWire's token-gated apt repo; drop it
           grep -rl 'freeswitch.signalwire.com' /etc/apt/sources.list.d/ /etc/apt/sources.list 2>/dev/null | xargs -r rm -f
           apt-get update
-          apt-get install -y --no-install-recommends cmake ca-certificates
+          # FS master made miniupnpc/libnatpmp hard core requirements
+          apt-get install -y --no-install-recommends cmake ca-certificates libminiupnpc-dev libnatpmp-dev
 
       - name: Build and install libnats (nats.c)
         run: |
