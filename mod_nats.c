@@ -553,6 +553,9 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_nats_shutdown)
 	}
 	/* dial threads may still be inside originate; they enqueue Event.Result before exiting */
 	mod_nats_methods_dial_stop();
+	/* bgapi jobs may still be inside a long switch_api_execute; join them
+	 * before the module image goes away */
+	mod_nats_methods_bgapi_stop();
 	mod_nats_publishers_stop();
 	/* connection last: all publisher threads have stopped by now.
 	 * NOTE: nats_Close() is a one-shot global library teardown and must NOT

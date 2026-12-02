@@ -836,7 +836,8 @@ static switch_status_t mn_setvar(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *
 		return SWITCH_STATUS_FALSE;
 	}
 	/* same forbidden set as Dial's global_params: a controller must not arm
-	 * execute_on_* / api_on_* hooks through a channel variable */
+	 * execute_on / api_on hooks through a channel variable. The value IS an
+	 * app invocation, so these names are rejected outright. */
 	cJSON_ArrayForEach(item, data) {
 		if (item->string && origin_var_forbidden(item->string)) {
 			if (extra) {
@@ -993,6 +994,19 @@ static switch_status_t mn_nativeapp(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 		}
 		return SWITCH_STATUS_FALSE;
 	}
+	/* variables-writing apps smuggle hook values: set/export/multiset/eval
+	 * with execute_on_answer=system::... is app execution by another door */
+	if (!zstr(args) && (!strcasecmp(cmd, "set") || !strcasecmp(cmd, "export") || !strcasecmp(cmd, "multiset") || !strcasecmp(cmd, "eval"))) {
+		const char *eq = strchr(args, '=');
+
+		if (eq && origin_var_forbidden(switch_str_nil(args))) {
+			if (extra) {
+				cJSON_AddNumberToObject(extra, "code", 400);
+				cJSON_AddStringToObject(extra, "message", "forbidden channel variable");
+			}
+			return SWITCH_STATUS_FALSE;
+		}
+	}
 	if (strlen(cmd) + strlen(switch_str_nil(args)) + 3 >= sizeof(spec)) {
 		return SWITCH_STATUS_FALSE;
 	}
@@ -1036,6 +1050,207 @@ static switch_status_t mn_nativeapi(mod_nats_req_ctx_t *ctx, cJSON *params, cJSO
 	return SWITCH_STATUS_SUCCESS;
 }
 
+/* Async native api (bgapi semantics) for long-running commands: the reply is
+ * a 202 with job_uuid, the command itself runs on the dial worker pool (a
+ * request worker would be held for the whole execution otherwise), and the
+ * output is delivered to the controller mailbox as Event.Result carrying the
+ * original rpc id. */
+typedef struct mod_nats_bgapi_job_s {
+	char *cmd;
+	char *arg;
+	char *ctrl_uuid;
+	char *rpc_id;
+	char *request_id;
+	char job_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	int rpc_id_is_number;
+	switch_thread_t *thread;
+} mod_nats_bgapi_job_t;
+
+/* live bgapi jobs: shutdown must join every thread the module started, or
+ * the job runs module code after the .so is unmapped. Mutex-free count via
+ * the chan_mutex-protected hash is overkill; a plain counter + list under
+ * the existing globals mutex is enough (jobs start/finish rarely). */
+static switch_hash_t *bgapi_jobs;
+static int bgapi_job_count;
+
+static void bgapi_job_free(mod_nats_bgapi_job_t *job)
+{
+	if (!job) {
+		return;
+	}
+	switch_safe_free(job->cmd);
+	switch_safe_free(job->arg);
+	switch_safe_free(job->ctrl_uuid);
+	switch_safe_free(job->rpc_id);
+	switch_safe_free(job->request_id);
+	free(job);
+}
+
+static void bgapi_job_untrack(mod_nats_bgapi_job_t *job)
+{
+	switch_mutex_lock(mod_nats_globals.mutex);
+	if (bgapi_jobs) {
+		switch_core_hash_delete(bgapi_jobs, job->job_uuid);
+		bgapi_job_count--;
+	}
+	switch_mutex_unlock(mod_nats_globals.mutex);
+}
+
+static void bgapi_job_run(mod_nats_bgapi_job_t *job)
+{
+	switch_stream_handle_t stream = { 0 };
+	cJSON *res;
+
+	if (!mod_nats_globals.running) {
+		res = cJSON_CreateObject();
+		cJSON_AddNumberToObject(res, "code", 480);
+		cJSON_AddStringToObject(res, "message", "shutting down");
+		cJSON_AddStringToObject(res, "node_uuid", mod_nats_globals.node_uuid);
+		cJSON_AddStringToObject(res, "job_uuid", job->job_uuid);
+		mod_nats_events_send_result(job->ctrl_uuid, job->rpc_id, job->rpc_id_is_number, res);
+		bgapi_job_untrack(job);
+		bgapi_job_free(job);
+		return;
+	}
+
+	SWITCH_STANDARD_STREAM(stream);
+	switch_api_execute(job->cmd, job->arg, NULL, &stream);
+
+	res = cJSON_CreateObject();
+	cJSON_AddNumberToObject(res, "code", 200);
+	cJSON_AddStringToObject(res, "message", "OK");
+	cJSON_AddStringToObject(res, "node_uuid", mod_nats_globals.node_uuid);
+	cJSON_AddStringToObject(res, "job_uuid", job->job_uuid);
+	if (!zstr(job->request_id)) {
+		cJSON_AddStringToObject(res, "request_id", job->request_id);
+	}
+	/* the command output rides the Event.Result like Dial's does; long
+	 * outputs stay one JSON string (same shape ESL's BACKGROUND_JOB body has) */
+	cJSON_AddStringToObject(res, "data", stream.data ? (char *) stream.data : "");
+	mod_nats_events_send_result(job->ctrl_uuid, job->rpc_id, job->rpc_id_is_number, res);
+	switch_safe_free(stream.data);
+	bgapi_job_untrack(job);
+	bgapi_job_free(job);
+}
+
+static void *SWITCH_THREAD_FUNC bgapi_thread(switch_thread_t *t, void *data)
+{
+	mod_nats_bgapi_job_t *job = (mod_nats_bgapi_job_t *) data;
+
+	bgapi_job_run(job);
+	return NULL;
+}
+
+/* shutdown: join every bgapi job thread before the module is unloaded. A
+ * job in flight (e.g. a long originate) keeps executing module code; the
+ * switch_api_execute call itself can legitimately take minutes. */
+void mod_nats_methods_bgapi_stop(void)
+{
+	switch_hash_index_t *hi;
+	void *val;
+	mod_nats_bgapi_job_t **jobs;
+	int n, i;
+	switch_status_t st;
+
+	switch_mutex_lock(mod_nats_globals.mutex);
+	n = bgapi_job_count;
+	jobs = n ? calloc(n, sizeof(*jobs)) : NULL;
+	i = 0;
+	if (bgapi_jobs && jobs) {
+		for (hi = switch_core_hash_first(bgapi_jobs); hi; hi = switch_core_hash_next(&hi)) {
+			switch_core_hash_this(hi, NULL, NULL, &val);
+			if (i < n) {
+				jobs[i++] = (mod_nats_bgapi_job_t *) val;
+			}
+		}
+	}
+	switch_mutex_unlock(mod_nats_globals.mutex);
+
+	for (i = 0; i < n && jobs; i++) {
+		if (jobs[i] && jobs[i]->thread) {
+			switch_thread_join(&st, jobs[i]->thread);
+		}
+	}
+	switch_safe_free(jobs);
+}
+
+static switch_status_t mn_bgapi(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
+{
+	cJSON *jcmd = cJSON_GetObjectItem(params, "cmd");
+	cJSON *jargs = cJSON_GetObjectItem(params, "args");
+	mod_nats_bgapi_job_t *job;
+	switch_threadattr_t *thd_attr = NULL;
+	char job_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	const char *cmd, *arg;
+
+	if (!extra) {
+		return SWITCH_STATUS_FALSE;
+	}
+	if (mod_nats_globals.allow_native_api != SWITCH_TRUE) {
+		cJSON_AddNumberToObject(extra, "code", 403);
+		cJSON_AddStringToObject(extra, "message", "native api disabled");
+		return SWITCH_STATUS_FALSE;
+	}
+	if (!jcmd || !cJSON_IsString(jcmd) || zstr(jcmd->valuestring)) {
+		return SWITCH_STATUS_FALSE;
+	}
+	cmd = jcmd->valuestring;
+	arg = (jargs && cJSON_IsString(jargs) && !zstr(jargs->valuestring)) ? jargs->valuestring : NULL;
+
+	job = (mod_nats_bgapi_job_t *) calloc(1, sizeof(*job));
+	if (!job) {
+		return SWITCH_STATUS_MEMERR;
+	}
+	switch_uuid_str(job->job_uuid, sizeof(job->job_uuid));
+	switch_copy_string(job_uuid, job->job_uuid, sizeof(job_uuid));
+	job->rpc_id_is_number = ctx->rpc_id_is_number;
+	job->cmd = strdup(cmd);
+	job->ctrl_uuid = strdup(ctx->ctrl_uuid);
+	job->rpc_id = strdup(switch_str_nil(ctx->rpc_id));
+	if (!zstr(arg)) {
+		job->arg = strdup(arg);
+	}
+	if (!zstr(ctx->request_id)) {
+		job->request_id = strdup(ctx->request_id);
+	}
+	if (!job->cmd || !job->ctrl_uuid || !job->rpc_id) {
+		bgapi_job_free(job);
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	if (!mod_nats_globals.running) {
+		bgapi_job_free(job);
+		cJSON_AddNumberToObject(extra, "code", 503);
+		cJSON_AddStringToObject(extra, "message", "shutting down");
+		return SWITCH_STATUS_FALSE;
+	}
+
+	/* joinable thread per job (tracked in bgapi_jobs so shutdown waits for
+	 * it): the 202 ack below is the enqueue; the Event.Result is the
+	 * completion, matched by job_uuid. */
+	switch_threadattr_create(&thd_attr, mod_nats_globals.pool);
+	if (thd_attr) {
+		switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);
+	}
+	if (!thd_attr || switch_thread_create(&job->thread, thd_attr, bgapi_thread, job, mod_nats_globals.pool) != SWITCH_STATUS_SUCCESS) {
+		bgapi_job_free(job);
+		cJSON_AddNumberToObject(extra, "code", 503);
+		cJSON_AddStringToObject(extra, "message", "could not start job");
+		return SWITCH_STATUS_FALSE;
+	}
+	switch_mutex_lock(mod_nats_globals.mutex);
+	if (bgapi_jobs) {
+		switch_core_hash_insert(bgapi_jobs, job->job_uuid, job);
+		bgapi_job_count++;
+	}
+	switch_mutex_unlock(mod_nats_globals.mutex);
+
+	cJSON_AddNumberToObject(extra, "code", 202);
+	cJSON_AddStringToObject(extra, "message", "accepted");
+	cJSON_AddStringToObject(extra, "job_uuid", job_uuid);
+	return SWITCH_STATUS_SUCCESS;
+}
+
 static switch_status_t mn_nativejsapi(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
 {
 	cJSON *jcmd = cJSON_GetObjectItem(params, "cmd");
@@ -1071,6 +1286,211 @@ static switch_status_t mn_nativejsapi(mod_nats_req_ctx_t *ctx, cJSON *params, cJ
 	}
 	switch_safe_free(arg);
 	switch_safe_free(stream.data);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+/* XNode.SendDTMF / fs.channel.senddtmf: send DTMF digits to the channel's
+ * peer (switch_core_session_send_dtmf_string, same engine uuid_send_dtmf
+ * uses). The event the far end's dequeue produces arrives as usual on the
+ * Event.Detected stream of whichever leg consumes them. */
+static switch_status_t mn_senddtmf(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
+{
+	switch_core_session_t *session;
+	cJSON *jdigits = cJSON_GetObjectItem(params, "dtmf");
+	const char *digits;
+	switch_status_t st;
+	switch_status_t own;
+
+	if ((own = require_owner(ctx, params, extra)) != SWITCH_STATUS_SUCCESS) {
+		return own;
+	}
+	digits = (jdigits && cJSON_IsString(jdigits) && !zstr(jdigits->valuestring)) ? jdigits->valuestring : NULL;
+	if (!digits || strspn(digits, "0123456789*#ABCDabcdwW") != strlen(digits)) {
+		/* only DTMF symbols plus the duration modifiers w/W; everything
+		 * else would be parsed as channel data by the core */
+		return SWITCH_STATUS_FALSE;
+	}
+	if (!(session = session_from_params(params, NULL, 0))) {
+		return SWITCH_STATUS_NOTFOUND;
+	}
+	st = switch_core_session_send_dtmf_string(session, digits);
+	switch_core_session_rwunlock(session);
+	return st == SWITCH_STATUS_SUCCESS ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* XNode.Unicast / fs.channel.unicast: bind the channel's RTP to a raw socket
+ * pair (switch_ivr_activate_unicast). Defaults mirror the ESL sendmsg
+ * "unicast" command. */
+static switch_status_t mn_unicast(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
+{
+	switch_core_session_t *session;
+	cJSON *item;
+	const char *transport = "udp";
+	const char *flags = NULL;
+	char lport[16] = "8025", rport[16] = "8026";
+	switch_status_t st;
+	switch_status_t own;
+
+	if ((own = require_owner(ctx, params, extra)) != SWITCH_STATUS_SUCCESS) {
+		return own;
+	}
+	{
+		static const char *const allowed_transports[] = { "udp", "tcp", "tcp_tls", NULL };
+		cJSON *jt = cJSON_GetObjectItem(params, "transport");
+		int i, ok = 0;
+
+		if (jt && cJSON_IsString(jt) && !zstr(jt->valuestring)) {
+			for (i = 0; allowed_transports[i]; i++) {
+				if (!strcasecmp(jt->valuestring, allowed_transports[i])) {
+					transport = allowed_transports[i];
+					ok = 1;
+					break;
+				}
+			}
+		} else {
+			ok = 1;
+		}
+		if (!ok) {
+			return SWITCH_STATUS_FALSE;
+		}
+	}
+	if ((item = cJSON_GetObjectItem(params, "local_port")) && cJSON_IsNumber(item) && item->valueint > 0 && item->valueint < 65536) {
+		snprintf(lport, sizeof(lport), "%d", item->valueint);
+	}
+	if ((item = cJSON_GetObjectItem(params, "remote_port")) && cJSON_IsNumber(item) && item->valueint > 0 && item->valueint < 65536) {
+		snprintf(rport, sizeof(rport), "%d", item->valueint);
+	}
+	if ((item = cJSON_GetObjectItem(params, "flags")) && cJSON_IsString(item) && !zstr(item->valuestring)) {
+		flags = item->valuestring;
+	}
+	/* ip parameters stay strings: the API takes char* and the ESL defaults
+	 * are loopback; a controller reaching another host passes explicit ips */
+	{
+		cJSON *jip;
+		const char *lip = "127.0.0.1", *rip = "127.0.0.1";
+
+		if ((jip = cJSON_GetObjectItem(params, "local_ip")) && cJSON_IsString(jip) && !zstr(jip->valuestring)) {
+			lip = jip->valuestring;
+		}
+		if ((jip = cJSON_GetObjectItem(params, "remote_ip")) && cJSON_IsString(jip) && !zstr(jip->valuestring)) {
+			rip = jip->valuestring;
+		}
+		if (!(session = session_from_params(params, NULL, 0))) {
+			return SWITCH_STATUS_NOTFOUND;
+		}
+		st = switch_ivr_activate_unicast(session,
+										  (char *) lip, (switch_port_t) atoi(lport),
+										  (char *) rip, (switch_port_t) atoi(rport),
+										  (char *) transport, (char *) flags);
+	}
+	switch_core_session_rwunlock(session);
+	return st == SWITCH_STATUS_SUCCESS ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* XNode.Nomedia / fs.channel.nomedia: proxy-media mode toggle
+ * (switch_ivr_nomedia, SMF_REBRIDGE - the same call the ESL sendmsg
+ * "nomedia" command makes). */
+static switch_status_t mn_nomedia(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
+{
+	cJSON *juuid = cJSON_GetObjectItem(params, "uuid");
+	const char *uuid;
+	switch_status_t own;
+
+	/* nomedia reconfigures both legs of a bridge; owner of THIS leg is the
+	 * gate (peer must be owned separately as usual when bridged) */
+	if ((own = require_owner(ctx, params, extra)) != SWITCH_STATUS_SUCCESS) {
+		return own;
+	}
+	uuid = (juuid && cJSON_IsString(juuid) && !zstr(juuid->valuestring)) ? juuid->valuestring : NULL;
+	if (!uuid) {
+		return SWITCH_STATUS_FALSE;
+	}
+	return switch_ivr_nomedia(uuid, SMF_REBRIDGE) == SWITCH_STATUS_SUCCESS ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* XNode.XferExt / fs.channel.xferext: transfer the channel to a caller
+ * extension built from an application list (switch_channel_transfer_to_
+ * extension) - the ESL sendmsg "xferext" semantics. apps is an array of
+ * "app arg" strings; an entry without a space is an app without args. */
+static switch_status_t mn_xferext(mod_nats_req_ctx_t *ctx, cJSON *params, cJSON *extra)
+{
+	switch_core_session_t *session;
+	cJSON *japps = cJSON_GetObjectItem(params, "apps");
+	cJSON *it;
+	switch_caller_extension_t *ext;
+	switch_status_t own;
+
+	if ((own = require_owner(ctx, params, extra)) != SWITCH_STATUS_SUCCESS) {
+		return own;
+	}
+	if (!japps || !cJSON_IsArray(japps) || cJSON_GetArraySize(japps) < 1) {
+		return SWITCH_STATUS_FALSE;
+	}
+	/* deny-list the whole request up front: transfer only queues the apps,
+	 * so an app that slips through would execute later with no gate left */
+	cJSON_ArrayForEach(it, japps) {
+		char app[256];
+		size_t n;
+
+		if (!cJSON_IsString(it) || zstr(it->valuestring)) {
+			continue;
+		}
+		n = strcspn(it->valuestring, " ");
+		if (n >= sizeof(app)) {
+			return SWITCH_STATUS_FALSE;
+		}
+		memcpy(app, it->valuestring, n);
+		app[n] = '\0';
+		if (app_forbidden(app)) {
+			if (extra) {
+				cJSON_AddNumberToObject(extra, "code", 403);
+				cJSON_AddStringToObject(extra, "message", "application not allowed over the bus");
+			}
+			return SWITCH_STATUS_FALSE;
+		}
+		/* the entry's arguments may arm a hook through a variables app:
+		 * "set execute_on_answer=system::..." */
+		{
+			const char *sp = strchr(it->valuestring, ' ');
+
+			if (sp && (!strcasecmp(app, "set") || !strcasecmp(app, "export") || !strcasecmp(app, "multiset") || !strcasecmp(app, "eval"))
+				&& origin_var_forbidden(sp + 1)) {
+				if (extra) {
+					cJSON_AddNumberToObject(extra, "code", 400);
+					cJSON_AddStringToObject(extra, "message", "forbidden channel variable");
+				}
+				return SWITCH_STATUS_FALSE;
+			}
+		}
+	}
+	if (!(session = session_from_params(params, NULL, 0))) {
+		return SWITCH_STATUS_NOTFOUND;
+	}
+	if (!(ext = switch_caller_extension_new(session, "xferext", "xferext"))) {
+		switch_core_session_rwunlock(session);
+		return SWITCH_STATUS_MEMERR;
+	}
+	cJSON_ArrayForEach(it, japps) {
+		char *app, *data;
+
+		if (!cJSON_IsString(it) || zstr(it->valuestring)) {
+			continue;
+		}
+		app = strdup(it->valuestring);
+		if (!app) {
+			continue;
+		}
+		data = strchr(app, ' ');
+		if (data) {
+			*data++ = '\0';
+		}
+		if (!zstr(app)) {
+			switch_caller_extension_add_application(session, ext, app, data);
+		}
+		free(app);
+	}
+	switch_channel_transfer_to_extension(switch_core_session_get_channel(session), ext);
+	switch_core_session_rwunlock(session);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -1348,6 +1768,15 @@ void mod_nats_methods_dial_start(void)
 	switch_threadattr_t *thd_attr;
 	int i, n;
 
+	if (!bgapi_jobs) {
+		switch_mutex_lock(mod_nats_globals.mutex);
+		if (!bgapi_jobs) {
+			switch_core_hash_init(&bgapi_jobs);
+			bgapi_job_count = 0;
+		}
+		switch_mutex_unlock(mod_nats_globals.mutex);
+	}
+
 	n = mod_nats_globals.workers;
 	if (n < 1) {
 		n = 1;
@@ -1390,6 +1819,7 @@ static int origin_var_forbidden(const char *s)
 	}
 	return 0;
 }
+
 
 /* XNode.Dial: direct originate via switch_ivr_originate. dial_string is
  * passed as data, never concatenated into an api command line. The b-leg
@@ -2001,7 +2431,12 @@ const mod_nats_method_t mod_nats_methods[] = {
 	{"fs.channel.data", "XNode.GetChannelData", mn_getchandata, SWITCH_TRUE},
 	{"fs.native.app", "XNode.NativeApp", mn_nativeapp, SWITCH_TRUE},
 	{"fs.native.api", "XNode.NativeAPI", mn_nativeapi, SWITCH_FALSE},
+	{"fs.native.bgapi", "XNode.BgAPI", mn_bgapi, SWITCH_FALSE},
 	{"fs.native.jsapi", "XNode.NativeJSAPI", mn_nativejsapi, SWITCH_FALSE},
+	{"fs.channel.senddtmf", "XNode.SendDTMF", mn_senddtmf, SWITCH_TRUE},
+	{"fs.channel.unicast", "XNode.Unicast", mn_unicast, SWITCH_TRUE},
+	{"fs.channel.nomedia", "XNode.Nomedia", mn_nomedia, SWITCH_TRUE},
+	{"fs.channel.xferext", "XNode.XferExt", mn_xferext, SWITCH_TRUE},
 	{"fs.node.status", "XNode.JStatus", mn_jstatus, SWITCH_FALSE},
 	{"fs.channel.dial", "XNode.Dial", mn_dial, SWITCH_FALSE},
 	{NULL, NULL, NULL, SWITCH_FALSE}

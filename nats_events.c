@@ -85,7 +85,10 @@ void mod_nats_event_fill_channel_params(switch_event_t *event, cJSON *params, co
 		snprintf(merged, sizeof(merged), "%s%s%s",
 				 global_csv,
 				 (!zstr(global_csv) && !zstr(per_ch)) ? "," : "",
-				 switch_str_nil(per_ch));
+				 /* per_ch is a NUL-terminated buffer, never NULL: the
+				  * switch_str_nil() macro tests its argument for truth and
+				  * trips -Werror=address on an array (FreeSWITCH 1.11 release) */
+				 per_ch);
 		if (!zstr(merged) && (list = strdup(merged)) != NULL) {
 			argc = switch_separate_string(list, ',', argv, (int) (sizeof(argv) / sizeof(argv[0])));
 			for (i = 0; i < argc; i++) {

@@ -479,9 +479,12 @@ switch_status_t mod_nats_conn_start(void)
 		mod_nats_globals.js_thread_count++;
 	}
 	if (mod_nats_globals.js_thread_count == 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR,
+						  MOD_NATS_NAME " JetStream publisher thread creation failed; module not loaded\n");
 		mod_nats_publishers_stop();
 		mod_nats_conn_stop();
-		return status;
+		/* status still holds the pub_thread result here: report the real failure */
+		return SWITCH_STATUS_GENERR;
 	}
 	switch_threadattr_create(&thd_attr, mod_nats_globals.pool);
 	switch_threadattr_stacksize_set(thd_attr, SWITCH_THREAD_STACKSIZE);

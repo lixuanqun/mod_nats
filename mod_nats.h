@@ -28,8 +28,12 @@
  * UnBridge2's b_uuid, exact JSON-RPC numeric id echo, 409 for a duplicate
  * in-flight idempotency key, silent hold, and js-workers for JetStream
  * publish throughput. Idempotency scope is now (uuid|node, ctrl_uuid,
- * method, key). */
-#define MOD_NATS_PROTO_VERSION "2.6.0"
+ * method, key). 2.7.0 closes the ESL feature gap for a drop-in control
+ * plane: XNode.SendDTMF, XNode.Unicast, XNode.Nomedia, XNode.XferExt and
+ * the async XNode.BgAPI (202 + Event.Result with the command output).
+ * sendevent stays deliberately unimplemented - injecting forged events
+ * into the bus is an attack surface ESL accepts and this module does not. */
+#define MOD_NATS_PROTO_VERSION "2.7.0"
 
 #define MOD_NATS_PREFIX_MAX 64
 #define MOD_NATS_URLS_MAX 1024
@@ -230,6 +234,8 @@ switch_status_t mod_nats_methods_register_channel(const char *uuid, const char *
 void mod_nats_methods_unregister_channel(const char *uuid);
 void mod_nats_methods_dial_start(void);
 void mod_nats_methods_dial_stop(void);
+/* Shutdown: join every in-flight fs.native.bgapi job thread (mod_nats.c). */
+void mod_nats_methods_bgapi_stop(void);
 switch_bool_t mod_nats_methods_channel_owned(const char *uuid);
 void mod_nats_methods_channel_params_copy(const char *uuid, char *buf, size_t buflen);
 void mod_nats_methods_snapshot_audience(const char *uuid, char *owner, size_t owner_len, mod_nats_obs_t **obs);
